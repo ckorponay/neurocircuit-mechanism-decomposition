@@ -157,3 +157,7 @@ No acceptance thresholds are selected from these results. Specify scientific
 thresholds, number of seeds and independent held-out synthetic designs before
 a confirmatory benchmark. No empirical, clinical or neural claims follow from
 a passing software smoke test.
+
+## Routing-stage follow-up
+
+The [oracle routing-stage diagnostic](NMD_V4_ROUTING_STAGES.md) isolates fixed versus learned A and persistent versus Transformer routing after the initial lag-recovery failure.
