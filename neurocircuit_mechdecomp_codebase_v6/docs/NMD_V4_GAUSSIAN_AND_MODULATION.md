@@ -153,3 +153,9 @@ A repeated gated-condition fit with the target-specific error readout gave
 mean held-out receiver transition MSE .00361 for the gated model versus
 .01655 for static (78.2% lower). Global error is dominated by independently
 excited source nodes, so the receiver-specific metric is useful.
+
+## Follow-up: BOLD and competing modulation candidates
+
+See [the gated BOLD benchmark](NMD_V4_GATED_BOLD.md) for the nonlinear
+coupled MAP experiment, paired BOLD interventions, and competing-triplet
+specificity tests.
