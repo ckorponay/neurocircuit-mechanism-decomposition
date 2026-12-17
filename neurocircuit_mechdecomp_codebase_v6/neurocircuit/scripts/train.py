@@ -8,6 +8,7 @@ import torch
 from torch.optim import Adam
 
 from neurocircuit.models.model import NeurocircuitMechDecomp
+from neurocircuit.models.transformer_head import n_lags_for_seconds
 from neurocircuit.training.losses import latent_dynamics_loss, routing_entropy_penalty
 from neurocircuit.utils.config import load_yaml
 from neurocircuit.utils.seed import seed_all
@@ -33,6 +34,7 @@ def build_model(cfg: dict) -> NeurocircuitMechDecomp:
         cortical_low_rank_rank=int(m.get("cortical_low_rank_rank", 0)),
         input_coupling=m.get("input_coupling","low_rank"),
         temporal_kernel_size=int(m.get("temporal_kernel_size",1)),
+        persistent_anchor_seconds=float(m.get("persistent_anchor_seconds",1.)),
     )
 
 
@@ -90,6 +92,8 @@ def main() -> None:
         else _load_anat_mask(args.dynamics_mask, R, device)
     )
 
+    model.initialize_routing_(anat_mask)
+
     if args.latent_npz is None:
         B = int(cfg.get("training", {}).get("batch_size", 2))
         T = int(cfg["data"].get("n_timepoints", 200))
@@ -118,6 +122,8 @@ def main() -> None:
             max_lag_seconds=max_lag_seconds,
             dynamics_mask=dynamics_mask,
             return_details=True,
+            burn_in=(n_lags_for_seconds(max_lag_seconds,tr_seconds)-1
+                     if model.transformer.persistent is not None else 0),
         )
         loss = dyn_loss
         ent = torch.zeros((), device=device)
@@ -128,6 +134,7 @@ def main() -> None:
 
         loss.backward()
         opt.step()
+        model.project_routing_()
 
         if step == 0 or (step + 1) % max(1, n_steps // 5) == 0:
             print(

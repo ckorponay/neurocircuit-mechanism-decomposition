@@ -78,7 +78,7 @@ class LinearSSM(nn.Module):
         if continuous_stability_mode not in {"projected", "diagonal_dominant"}:
             raise ValueError("unknown continuous_stability_mode")
 
-        if input_coupling not in {"low_rank", "diagonal"}:
+        if input_coupling not in {"low_rank", "diagonal", "identity"}:
             raise ValueError("unknown input_coupling")
         self.input_coupling = input_coupling
         self.n = int(n_regions)
@@ -134,6 +134,11 @@ class LinearSSM(nn.Module):
             self.gain_raw = nn.Parameter(torch.full((n_regions,), -2.2521685))
             self.register_parameter("U", None)
             self.register_parameter("V", None)
+        elif input_coupling == "identity":
+            # Persistent effective kernels already include input scale.
+            self.register_parameter("U", None)
+            self.register_parameter("V", None)
+            self.register_parameter("gain_raw", None)
         else:
             self.U = nn.Parameter(0.01 * torch.randn(n_regions, rank_B))
             self.V = nn.Parameter(0.01 * torch.randn(n_regions, rank_B))
@@ -143,6 +148,9 @@ class LinearSSM(nn.Module):
         """Direct input map (continuous B_c or legacy discrete B)."""
         if self.input_coupling == "diagonal":
             return torch.diag(F.softplus(self.gain_raw))
+        if self.input_coupling == "identity":
+            ref = next(self.parameters())
+            return torch.eye(self.n,dtype=ref.dtype,device=ref.device)
         return self.U @ self.V.T
 
     def _mask_with_diagonal(self, dynamics_mask: torch.Tensor | None, device) -> torch.Tensor | None:

@@ -8,6 +8,7 @@ from einops import rearrange
 from neurocircuit.ops.graph_mask import apply_graph_mask
 from neurocircuit.ops.relative_lag import RelativeLagEmbedding
 from neurocircuit.models.temporal_encoder import TemporalEncoder
+from neurocircuit.models.persistent_lag import PersistentLagKernel
 
 
 def n_lags_for_seconds(max_lag_seconds: float, tr_seconds: float) -> int:
@@ -262,15 +263,27 @@ class TransformerPropagationHead(nn.Module):
         interaction_dim: int = 16,
         legacy_oldest_first: bool = True,
         temporal_kernel_size: int = 1,
+        n_regions: int | None = None,
+        persistent_anchor_seconds: float = 1.,
     ):
         super().__init__()
-        if attention_mode not in {"legacy_additive", "edge_conditioned_sparse"}:
+        if attention_mode not in {"legacy_additive", "edge_conditioned_sparse", "persistent_kernel"}:
             raise ValueError("unknown attention_mode")
         self.n_lags = n_lags
         self.lag_embedding_mode = lag_embedding_mode
         self.max_lag_seconds = float(max_lag_seconds)
         self.attention_mode = attention_mode
         self.legacy_oldest_first = bool(legacy_oldest_first)
+        self.persistent = None
+        if attention_mode == "persistent_kernel":
+            if n_regions is None or lag_embedding_mode != "seconds" or temporal_kernel_size != 1:
+                raise ValueError("persistent kernel needs n_regions, physical seconds and scalar context")
+            self.temporal_kernel_size = 1
+            self.attention = None
+            self.proj = None
+            self.temporal_encoder = None
+            self.persistent = PersistentLagKernel(n_regions,max_lag_seconds,persistent_anchor_seconds)
+            return
 
         if attention_mode == "legacy_additive":
             self.attention = FactorizedSpatialTemporalAttention(
@@ -328,6 +341,14 @@ class TransformerPropagationHead(nn.Module):
         return_pi: bool | None = None,
     ) -> dict:
         B, R, T = x_hat.shape
+        if self.persistent is not None:
+            if max_lag_seconds is not None and abs(float(max_lag_seconds)-self.max_lag_seconds)>1e-9:
+                raise ValueError("persistent kernel requires its configured physical lag span")
+            _, lag_seconds, L = self._lag_grid(x_hat,max_lag,tr_seconds,max_lag_seconds)
+            out = self.persistent(lagged_windows(x_hat,L),anat_mask,lag_seconds,
+                                  return_pi=bool(return_pi))
+            out.update(lag_seconds=lag_seconds,n_lags=L,attention_mode=self.attention_mode)
+            return out
         tokens = (self.proj(x_hat.unsqueeze(-1)) if self.temporal_encoder is None
                   else self.temporal_encoder(x_hat))
         lag_values, lag_seconds, L = self._lag_grid(

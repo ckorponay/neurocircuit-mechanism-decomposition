@@ -27,6 +27,7 @@ ARCHITECTURES = {
     "diagonal_only": ("diagonal", False),
     "causal_only": ("low_rank", True),
     "v4": ("diagonal", True),
+    "persistent": ("identity", False),
 }
 MODES = ("oracle", "known", "misspecified")
 CONTRASTS = ("source_rms", "edge_coefficient", "other_edge_coefficient",
@@ -66,7 +67,7 @@ def fit_condition(w, *, arch, mode, seed, n_train, steps, refresh, map_steps,
     context = len(w.lag_seconds) if causal else 1
     model = NeurocircuitMechDecomp(
         N_REGIONS, d_model=24, lag_interaction_dim=8, lag_embedding_mode="seconds",
-        max_lag_seconds=6., attention_mode="edge_conditioned_sparse",
+        max_lag_seconds=6., attention_mode="persistent_kernel" if arch=="persistent" else "edge_conditioned_sparse",
         legacy_oldest_first=False, ssm_parameterization="continuous",
         continuous_stability_mode="diagonal_dominant",
         input_coupling=coupling, temporal_kernel_size=context,
@@ -74,6 +75,7 @@ def fit_condition(w, *, arch, mode, seed, n_train, steps, refresh, map_steps,
     as_float = lambda a: torch.as_tensor(a, dtype=torch.float32, device=device)
     route = torch.as_tensor(w.route_mask, device=device)
     dyn = torch.as_tensor(w.dynamics_mask, device=device)
+    model.initialize_routing_(route)
     truth = as_float(w.x)
     y = as_float(w.y)
     h, delay, amp = w.hrf.copy(), w.delay.copy(), w.amplitude.copy()
@@ -118,6 +120,7 @@ def fit_condition(w, *, arch, mode, seed, n_train, steps, refresh, map_steps,
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.)
         opt.step()
+        model.project_routing_()
         if step == 0 or (step+1) % refresh == 0 or step == steps-1:
             history.append(float(loss.detach()))
 
@@ -132,7 +135,8 @@ def fit_condition(w, *, arch, mode, seed, n_train, steps, refresh, map_steps,
         # pi: [B,T,routed_target,source,lag]; average only evaluated transitions.
         pi = _np(out["pi"][:, burn:-1]).mean(axis=(0, 1)).transpose(1, 0, 2)
         # Compose routing with continuous B, including off-target leakage.
-        C = np.einsum("jk,ikl->ijl", B, pi)
+        C = (_np(out["effective_kernel"]) if "effective_kernel" in out
+             else np.einsum("jk,ikl->ijl", B, pi))
         qmass, true_mass = pi.sum(-1), w.routing.sum(-1)
         lag, true_lag = _centroid(pi, w.lag_seconds), _centroid(w.routing, w.lag_seconds)
         xh, xt = _np(x_est), w.x[test]

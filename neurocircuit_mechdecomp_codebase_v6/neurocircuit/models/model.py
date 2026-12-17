@@ -36,8 +36,11 @@ class NeurocircuitMechDecomp(nn.Module):
         include_systemic_observation: bool = True,
         input_coupling: str = "low_rank",
         temporal_kernel_size: int = 1,
+        persistent_anchor_seconds: float = 1.,
     ):
         super().__init__()
+        if (attention_mode == "persistent_kernel") != (input_coupling == "identity"):
+            raise ValueError("persistent_kernel must be paired with identity input_coupling")
         self.ssm = LinearSSM(
             n_regions=n_regions,
             parameterization=ssm_parameterization,
@@ -57,11 +60,25 @@ class NeurocircuitMechDecomp(nn.Module):
             interaction_dim=lag_interaction_dim,
             legacy_oldest_first=legacy_oldest_first,
             temporal_kernel_size=temporal_kernel_size,
+            n_regions=n_regions,
+            persistent_anchor_seconds=persistent_anchor_seconds,
             dropout=0.0 if attention_mode == "edge_conditioned_sparse" else 0.1,
         )
         self.observation = HemodynamicObservationModel(
             include_systemic=include_systemic_observation
         )
+
+    @torch.no_grad()
+    def initialize_routing_(self, anat_mask: torch.Tensor) -> None:
+        """Initialize the experimental persistent kernel before a fresh fit."""
+        if self.transformer.persistent is not None:
+            self.transformer.persistent.initialize_(anat_mask)
+
+    @torch.no_grad()
+    def project_routing_(self) -> None:
+        """Projected nonnegative kernel optimizer step; no-op for attention."""
+        if self.transformer.persistent is not None:
+            self.transformer.persistent.project_()
 
     def route_latent(
         self,

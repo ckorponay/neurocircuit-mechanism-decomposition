@@ -161,3 +161,7 @@ a passing software smoke test.
 ## Routing-stage follow-up
 
 The [oracle routing-stage diagnostic](NMD_V4_ROUTING_STAGES.md) isolates fixed versus learned A and persistent versus Transformer routing after the initial lag-recovery failure.
+
+## Persistent-kernel replication
+
+The benchmark also supports the experimental `--architectures persistent` option; see [NMD_V4_PERSISTENT_KERNEL.md](NMD_V4_PERSISTENT_KERNEL.md). For this architecture `effective_hat` is the directly optimized nonnegative lag kernel and B_c is identity; relative routing alone does not include its effective target gain.

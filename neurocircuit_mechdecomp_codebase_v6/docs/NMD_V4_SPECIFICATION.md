@@ -73,3 +73,7 @@ yet the full individualized, five-mechanism inverse model.
 ## Ground-truth benchmark (phase 2)
 
 The independent integrated mechanism benchmark is documented in [NMD_V4_MECHANISM_BENCHMARK.md](NMD_V4_MECHANISM_BENCHMARK.md). Start with the oracle screen and use known/misspecified hemodynamics only after inspecting oracle recovery. This experimental harness does not establish mechanism identifiability.
+
+## Persistent-kernel experimental integration
+
+The [persistent kernel option](NMD_V4_PERSISTENT_KERNEL.md) implements explicitly indexed nonnegative effective lag coefficients in the existing model and synthetic hemodynamic benchmark. Previous attention modes and the public-data defaults are unchanged.
