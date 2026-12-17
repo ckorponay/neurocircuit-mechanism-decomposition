@@ -90,3 +90,9 @@ experimental: successful fitting with true neural states does not imply
 successful inference from BOLD, subject-level gain identification, or clinical
 validity. A dynamic Transformer residual should be added only after persistent
 recovery is confirmed and evaluated against dynamic ground truth.
+
+## Further experimental development
+
+See [uncertainty-aware inference and third-region modulation](NMD_V4_GAUSSIAN_AND_MODULATION.md)
+for the optional Gaussian reference estimator and explicit pathway modulation
+oracle. Neither replaces the default public-data workflow.

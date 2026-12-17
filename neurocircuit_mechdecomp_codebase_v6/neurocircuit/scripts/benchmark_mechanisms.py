@@ -15,6 +15,8 @@ import numpy as np
 import torch
 
 from neurocircuit.inference.alternating import infer_latent_and_drive_alternating
+from neurocircuit.inference.gaussian_persistent import fit_gaussian_em
+from neurocircuit.models.observation_model import delayed_systemic_component
 from neurocircuit.models.model import NeurocircuitMechDecomp
 from neurocircuit.synthetic.mechanism_world import (
     generate, known_A_oracle, SCENARIOS, SOURCE, TARGET, OTHER_SOURCE, N_REGIONS,
@@ -60,8 +62,15 @@ def _fc(x):
 
 
 def fit_condition(w, *, arch, mode, seed, n_train, steps, refresh, map_steps,
-                  outer_steps, lr, dynamics_weight, device="cpu"):
+                  outer_steps, lr, dynamics_weight, device="cpu", estimator="map",
+                  initial_process_sd=.2, initial_observation_sd=.05,
+                  learn_observation=True):
     """Use the integrated model/inference/loss; no truth initializes model fits."""
+    if estimator not in ("map","gaussian_em"):
+        raise ValueError("unknown estimator")
+    if estimator=="gaussian_em" and (arch!="persistent" or mode=="oracle" or device!="cpu"
+                                     or steps%refresh):
+        raise ValueError("Gaussian EM requires persistent, known/misspecified, CPU, and steps divisible by refresh")
     seed_all(seed)
     coupling, causal = ARCHITECTURES[arch]
     context = len(w.lag_seconds) if causal else 1
@@ -73,6 +82,9 @@ def fit_condition(w, *, arch, mode, seed, n_train, steps, refresh, map_steps,
         input_coupling=coupling, temporal_kernel_size=context,
         include_systemic_observation=True).to(device)
     as_float = lambda a: torch.as_tensor(a, dtype=torch.float32, device=device)
+    if estimator=="gaussian_em":
+        model = model.double()
+        as_float = lambda a: torch.as_tensor(a, dtype=torch.float64, device=device)
     route = torch.as_tensor(w.route_mask, device=device)
     dyn = torch.as_tensor(w.dynamics_mask, device=device)
     model.initialize_routing_(route)
@@ -88,7 +100,15 @@ def fit_condition(w, *, arch, mode, seed, n_train, steps, refresh, map_steps,
         amp *= .8
     th, td, ta, ts = map(as_float, (h, delay, amp, w.systemic))
 
+    gaussian_fit = None
+    posterior_test = None
+    if estimator=="gaussian_em":
+        with torch.no_grad():
+            yc = _np(y-delayed_systemic_component(ts,td,ta,w.tr))
+
     def infer(sel):
+        if gaussian_fit is not None:
+            return as_float(gaussian_fit.infer(model,yc[sel],h,route,dyn,w.tr).mean)
         if mode == "oracle":
             return truth[sel].detach()
         model.eval()
@@ -108,7 +128,14 @@ def fit_condition(w, *, arch, mode, seed, n_train, steps, refresh, map_steps,
     if burn >= w.x.shape[2]-2:
         raise ValueError("frames too short for common history/HRF burn-in")
     history = []
-    for step in range(steps):
+    if estimator=="gaussian_em":
+        gaussian_fit = fit_gaussian_em(model,yc[train],h,route,dyn,w.tr,
+                        em_iterations=steps//refresh,m_steps=refresh,lr=lr,
+                        initial_process_sd=initial_process_sd,
+                        initial_observation_sd=initial_observation_sd,
+                        learn_observation=learn_observation)
+        history = [-a["log_likelihood"] for a in gaussian_fit.history]
+    for step in range(steps if gaussian_fit is None else 0):
         if step % refresh == 0:
             x_fit = infer(train)
         model.train()
@@ -124,7 +151,11 @@ def fit_condition(w, *, arch, mode, seed, n_train, steps, refresh, map_steps,
         if step == 0 or (step+1) % refresh == 0 or step == steps-1:
             history.append(float(loss.detach()))
 
-    x_est = infer(test)
+    if gaussian_fit is not None:
+        posterior_test = gaussian_fit.infer(model,yc[test],h,route,dyn,w.tr)
+        x_est = as_float(posterior_test.mean)
+    else:
+        x_est = infer(test)
     x_train_final = infer(train)
     model.eval()
     with torch.no_grad():
@@ -171,7 +202,12 @@ def fit_condition(w, *, arch, mode, seed, n_train, steps, refresh, map_steps,
     gain, gain_true = C_sum.sum(0), C_true_sum.sum(0)
     # Dense B may redirect inputs even when the routing mask itself is honored.
     leakage = np.abs(C[~mask]).sum() / max(np.abs(C).sum(), 1e-12)
+    posterior_var = (None if posterior_test is None else
+                     np.diag(posterior_test.covariance).reshape(xh.shape[-1],N_REGIONS).T)
+    source_power = float(np.mean(xh[:,SOURCE,sl]**2))
     row = {
+        "estimator": estimator,
+        "training_objective": "negative marginal log likelihood" if gaussian_fit is not None else "transition MSE",
         "scenario": w.scenario, "architecture": arch, "mode": mode, "seed": seed,
         "tr": w.tr, "train_runs": n_train, "test_runs": len(xt), "burn": burn,
         "training_steps": steps, "initial_loss": history[0], "final_loss": history[-1],
@@ -191,7 +227,9 @@ def fit_condition(w, *, arch, mode, seed, n_train, steps, refresh, map_steps,
         "off_mask_effective_fraction": float(leakage),
         "routing_mass_mae": float(np.abs(qmass[mask] - true_mass[mask]).mean()),
         "routing_lag_mae_seconds": float(np.abs(lag[mask] - true_lag[mask]).mean()),
-        "estimated_source_rms": float(np.sqrt(np.mean(xh[:, SOURCE, sl]**2))),
+        "estimated_source_rms": float(np.sqrt(source_power + (0. if posterior_var is None else
+                                              posterior_var[SOURCE,sl].mean()))),
+        "posterior_mean_source_rms": float(np.sqrt(source_power)),
         "true_source_rms": float(np.sqrt(np.mean(xt[:, SOURCE, sl]**2))),
         "estimated_edge_coefficient": float(C_sum[SOURCE, TARGET]),
         "true_edge_coefficient": float(C_true_sum[SOURCE, TARGET]),
@@ -225,6 +263,10 @@ def fit_condition(w, *, arch, mode, seed, n_train, steps, refresh, map_steps,
         lag_seconds=w.lag_seconds, route_mask=mask, dynamics_mask=w.dynamics_mask,
         x_hat=xh, x_true=xt, y_true=w.y[test], y_hat=_np(y_est),
         loss_history=np.array(history))
+    if gaussian_fit is not None:
+        arrays.update(posterior_variance=posterior_var,process_var_hat=gaussian_fit.process_var,
+                      observation_var_hat=gaussian_fit.observation_var,
+                      em_log_likelihood=np.asarray([-v for v in history]))
     return row, arrays
 
 
@@ -351,7 +393,10 @@ def run_benchmark(args):
                     row, arrays = fit_condition(w, arch=arch, mode=mode, seed=seed,
                         n_train=args.train_runs, steps=args.steps, refresh=args.refresh,
                         map_steps=args.map_steps, outer_steps=args.outer_steps, lr=args.lr,
-                        dynamics_weight=args.dynamics_weight, device=args.device)
+                        dynamics_weight=args.dynamics_weight, device=args.device,
+                        estimator=args.estimator,initial_process_sd=args.initial_process_sd,
+                        initial_observation_sd=args.initial_observation_sd,
+                        learn_observation=not args.fixed_observation_variance)
                     rows.append(row)
                     np.savez_compressed(arrays_dir/f"{seed}_{mode}_{arch}_{scenario}.npz", **arrays)
                     _csv(out/"metrics.csv", rows)
@@ -380,6 +425,11 @@ def main():
     p.add_argument("--outer-steps", type=int, default=2)
     p.add_argument("--lr", type=float, default=.003)
     p.add_argument("--dynamics-weight", type=float, default=.02)
+    p.add_argument("--estimator", choices=["map","gaussian_em"],default="map")
+    p.add_argument("--initial-process-sd",type=float,default=.2)
+    p.add_argument("--initial-observation-sd",type=float,default=.05)
+    p.add_argument("--fixed-observation-variance",action="store_true",
+                   help="Gaussian EM only: hold initial observation variance fixed; disclose if set to known truth")
     p.add_argument("--process-noise", type=float, default=.06)
     p.add_argument("--observation-noise", type=float, default=.03)
     p.add_argument("--threads", type=int, default=2)

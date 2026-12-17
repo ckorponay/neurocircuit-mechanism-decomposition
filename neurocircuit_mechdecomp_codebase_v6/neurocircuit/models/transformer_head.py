@@ -265,6 +265,7 @@ class TransformerPropagationHead(nn.Module):
         temporal_kernel_size: int = 1,
         n_regions: int | None = None,
         persistent_anchor_seconds: float = 1.,
+        modulator_triplets=None,
     ):
         super().__init__()
         if attention_mode not in {"legacy_additive", "edge_conditioned_sparse", "persistent_kernel"}:
@@ -275,6 +276,8 @@ class TransformerPropagationHead(nn.Module):
         self.attention_mode = attention_mode
         self.legacy_oldest_first = bool(legacy_oldest_first)
         self.persistent = None
+        if modulator_triplets is not None and attention_mode!="persistent_kernel":
+            raise ValueError("explicit third-region modulation requires persistent_kernel")
         if attention_mode == "persistent_kernel":
             if n_regions is None or lag_embedding_mode != "seconds" or temporal_kernel_size != 1:
                 raise ValueError("persistent kernel needs n_regions, physical seconds and scalar context")
@@ -282,7 +285,8 @@ class TransformerPropagationHead(nn.Module):
             self.attention = None
             self.proj = None
             self.temporal_encoder = None
-            self.persistent = PersistentLagKernel(n_regions,max_lag_seconds,persistent_anchor_seconds)
+            self.persistent = PersistentLagKernel(n_regions,max_lag_seconds,persistent_anchor_seconds,
+                                                  modulator_triplets=modulator_triplets)
             return
 
         if attention_mode == "legacy_additive":

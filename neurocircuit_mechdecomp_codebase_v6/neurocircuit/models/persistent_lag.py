@@ -11,14 +11,18 @@ import math
 import torch
 from torch import nn
 import torch.nn.functional as F
+from neurocircuit.models.pathway_modulation import ThirdRegionGate
 
 
 class PersistentLagKernel(nn.Module):
-    def __init__(self, n_regions: int, max_lag_seconds: float, anchor_seconds: float = 1.):
+    def __init__(self, n_regions: int, max_lag_seconds: float, anchor_seconds: float = 1.,
+                 modulator_triplets=None):
         super().__init__()
         if n_regions < 1 or max_lag_seconds < 0 or anchor_seconds <= 0:
             raise ValueError("invalid persistent lag grid")
         self.n_regions = int(n_regions)
+        self.modulation = (ThirdRegionGate(n_regions,modulator_triplets)
+                           if modulator_triplets is not None else None)
         n_anchors = int(math.ceil(max_lag_seconds / anchor_seconds)) + 1
         self.register_buffer("anchor_lag_seconds",torch.linspace(0.,max_lag_seconds,n_anchors))
         self.coefficients = nn.Parameter(torch.full((n_regions,n_regions,n_anchors),
@@ -96,14 +100,29 @@ class PersistentLagKernel(nn.Module):
                 contrib = (x_windows[:,src,:,:]*C[src,j,:][None,:,None,:]).sum(-1)
                 mean[:,src,j] = contrib.mean(-1)
                 rms[:,src,j] = contrib.square().mean(-1).sqrt()
+        gates = None
+        if self.modulation is not None:
+            # Only modulate the named pair's own input, before aggregation.
+            # A gate cannot create an additive projection or an off-mask edge.
+            gates = self.modulation(x_windows[...,0],m)
+            src,tgt = self.modulation.edges.T
+            base = (x_windows[:,src,:,:]*C[src,tgt,:][None,:,None,:]).sum(-1)
+            gated = base*gates
+            drive = drive.index_add(1,tgt,gated-base)
+            mean[:,src,tgt] = gated.mean(-1)
+            rms[:,src,tgt] = gated.square().mean(-1).sqrt()
         out = dict(drive=drive,edge_mass=expand_edge(mass),
                    edge_drive_mean=mean,edge_drive_rms=rms,
                    edge_lag_centroid_seconds=valid_edge(centroid),
                    edge_lag_peak_seconds=valid_edge(peak),
                    edge_lag_concentration=valid_edge(concentration),
                    effective_kernel=C,target_effective_gain=gain)
+        if gates is not None:
+            out.update(modulated_edges=self.modulation.edges, edge_gate=gates,
+                       modulator_triplets=self.modulation.triplets,
+                       modulator_beta=self.modulation.beta)
         if return_pi:
-            # Relative allocation, not effective coefficients. To reconstruct
-            # drive multiply the normalized allocation by target_effective_gain.
+            # Baseline relative allocation, not effective coefficients. To
+            # reconstruct gated drive, additionally apply pathway-specific gates.
             out["pi"] = q.transpose(0,1)[None,None].expand(B,T,R,R,L)
         return out

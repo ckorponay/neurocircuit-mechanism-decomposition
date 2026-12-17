@@ -37,6 +37,7 @@ class NeurocircuitMechDecomp(nn.Module):
         input_coupling: str = "low_rank",
         temporal_kernel_size: int = 1,
         persistent_anchor_seconds: float = 1.,
+        modulator_triplets=None,
     ):
         super().__init__()
         if (attention_mode == "persistent_kernel") != (input_coupling == "identity"):
@@ -62,6 +63,7 @@ class NeurocircuitMechDecomp(nn.Module):
             temporal_kernel_size=temporal_kernel_size,
             n_regions=n_regions,
             persistent_anchor_seconds=persistent_anchor_seconds,
+            modulator_triplets=modulator_triplets,
             dropout=0.0 if attention_mode == "edge_conditioned_sparse" else 0.1,
         )
         self.observation = HemodynamicObservationModel(
