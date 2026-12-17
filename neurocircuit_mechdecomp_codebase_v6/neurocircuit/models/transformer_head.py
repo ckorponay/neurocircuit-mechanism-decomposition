@@ -7,6 +7,7 @@ from einops import rearrange
 
 from neurocircuit.ops.graph_mask import apply_graph_mask
 from neurocircuit.ops.relative_lag import RelativeLagEmbedding
+from neurocircuit.models.temporal_encoder import TemporalEncoder
 
 
 def n_lags_for_seconds(max_lag_seconds: float, tr_seconds: float) -> int:
@@ -165,6 +166,8 @@ class EdgeConditionedSparseAttention(nn.Module):
 
         drive = torch.zeros(B, R, T, device=tokens.device, dtype=tokens.dtype)
         edge_mass = torch.zeros(B, R, R, device=tokens.device, dtype=tokens.dtype)
+        edge_drive_mean = torch.zeros_like(edge_mass)
+        edge_drive_rms = torch.zeros_like(edge_mass)
         edge_lag_centroid = torch.full_like(edge_mass, float("nan"))
         edge_lag_peak = torch.full_like(edge_mass, float("nan"))
         edge_lag_concentration = torch.full_like(edge_mass, float("nan"))
@@ -209,7 +212,10 @@ class EdgeConditionedSparseAttention(nn.Module):
             pi = self.drop(pi)
 
             x_src = x_windows[:, src, :, :].permute(0, 2, 1, 3)  # [B,T,K,L]
-            drive[:, j, :] = (pi * x_src).sum(dim=(2, 3))
+            contribution = (pi * x_src).sum(dim=-1)  # [B,T,K]
+            drive[:, j, :] = contribution.sum(dim=-1)
+            edge_drive_mean[:, src, j] = contribution.mean(dim=1)
+            edge_drive_rms[:, src, j] = contribution.square().mean(dim=1).sqrt()
 
             # Time-integrated pathway summaries, keeping source and target explicit.
             pi_time = pi.sum(dim=1)  # [B,K,L]
@@ -233,6 +239,8 @@ class EdgeConditionedSparseAttention(nn.Module):
         out = {
             "drive": drive,
             "edge_mass": edge_mass,
+            "edge_drive_mean": edge_drive_mean,
+            "edge_drive_rms": edge_drive_rms,
             "edge_lag_centroid_seconds": edge_lag_centroid,
             "edge_lag_peak_seconds": edge_lag_peak,
             "edge_lag_concentration": edge_lag_concentration,
@@ -253,6 +261,7 @@ class TransformerPropagationHead(nn.Module):
         attention_mode: str = "legacy_additive",
         interaction_dim: int = 16,
         legacy_oldest_first: bool = True,
+        temporal_kernel_size: int = 1,
     ):
         super().__init__()
         if attention_mode not in {"legacy_additive", "edge_conditioned_sparse"}:
@@ -280,7 +289,12 @@ class TransformerPropagationHead(nn.Module):
                 max_lag_seconds=max_lag_seconds,
                 interaction_dim=interaction_dim,
             )
-        self.proj = nn.Linear(1, d_model)
+        if temporal_kernel_size < 1:
+            raise ValueError("temporal_kernel_size must be >= 1")
+        self.temporal_kernel_size = int(temporal_kernel_size)
+        self.proj = nn.Linear(1, d_model) if temporal_kernel_size == 1 else None
+        self.temporal_encoder = (TemporalEncoder(d_model, temporal_kernel_size, causal=True)
+                                 if temporal_kernel_size > 1 else None)
 
     def _lag_grid(
         self,
@@ -314,7 +328,8 @@ class TransformerPropagationHead(nn.Module):
         return_pi: bool | None = None,
     ) -> dict:
         B, R, T = x_hat.shape
-        tokens = self.proj(x_hat.unsqueeze(-1))
+        tokens = (self.proj(x_hat.unsqueeze(-1)) if self.temporal_encoder is None
+                  else self.temporal_encoder(x_hat))
         lag_values, lag_seconds, L = self._lag_grid(
             x_hat, max_lag, tr_seconds, max_lag_seconds
         )

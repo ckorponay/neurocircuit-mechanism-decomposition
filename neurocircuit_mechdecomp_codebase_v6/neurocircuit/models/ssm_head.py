@@ -68,6 +68,7 @@ class LinearSSM(nn.Module):
         discretization_method: str = "solve",
         n_cortical_regions: int = 0,
         cortical_low_rank_rank: int = 0,
+        input_coupling: str = "low_rank",
     ):
         super().__init__()
         if parameterization not in {"discrete", "continuous"}:
@@ -77,6 +78,9 @@ class LinearSSM(nn.Module):
         if continuous_stability_mode not in {"projected", "diagonal_dominant"}:
             raise ValueError("unknown continuous_stability_mode")
 
+        if input_coupling not in {"low_rank", "diagonal"}:
+            raise ValueError("unknown input_coupling")
+        self.input_coupling = input_coupling
         self.n = int(n_regions)
         self.parameterization = parameterization
         self.initial_state = initial_state
@@ -125,8 +129,21 @@ class LinearSSM(nn.Module):
             self.register_parameter("cortical_U", None)
             self.register_parameter("cortical_V", None)
 
-        self.U = nn.Parameter(0.01 * torch.randn(n_regions, rank_B))
-        self.V = nn.Parameter(0.01 * torch.randn(n_regions, rank_B))
+        if input_coupling == "diagonal":
+            # Positive effective input sensitivity; initialized near 0.1.
+            self.gain_raw = nn.Parameter(torch.full((n_regions,), -2.2521685))
+            self.register_parameter("U", None)
+            self.register_parameter("V", None)
+        else:
+            self.U = nn.Parameter(0.01 * torch.randn(n_regions, rank_B))
+            self.V = nn.Parameter(0.01 * torch.randn(n_regions, rank_B))
+            self.register_parameter("gain_raw", None)
+
+    def input_matrix(self) -> torch.Tensor:
+        """Direct input map (continuous B_c or legacy discrete B)."""
+        if self.input_coupling == "diagonal":
+            return torch.diag(F.softplus(self.gain_raw))
+        return self.U @ self.V.T
 
     def _mask_with_diagonal(self, dynamics_mask: torch.Tensor | None, device) -> torch.Tensor | None:
         if dynamics_mask is None:
@@ -211,7 +228,7 @@ class LinearSSM(nn.Module):
         if self.parameterization != "continuous":
             raise ValueError("continuous_matrices requires continuous parameterization")
         A_c = self.effective_A_continuous(dynamics_mask=dynamics_mask)
-        B_c = self.U @ self.V.T
+        B_c = self.input_matrix()
         return A_c, B_c
 
     def step_matrices(
@@ -225,7 +242,7 @@ class LinearSSM(nn.Module):
             m = self._mask_with_diagonal(dynamics_mask, A.device)
             if m is not None:
                 A = A * m.to(A.dtype)
-            return A, self.U @ self.V.T
+            return A, self.input_matrix()
 
         if tr_seconds is None:
             raise ValueError("continuous SSM requires tr_seconds")
@@ -284,7 +301,7 @@ class LinearSSM(nn.Module):
             out.update(
                 {
                     "A": A_step,
-                    "B": self.U @ self.V.T,
+                    "B": self.input_matrix(),
                     "legacy_spectral_radius": torch.linalg.eigvals(A_step).abs().max().real,
                 }
             )

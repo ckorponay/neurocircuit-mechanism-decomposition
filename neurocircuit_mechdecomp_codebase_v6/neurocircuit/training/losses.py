@@ -14,6 +14,7 @@ def latent_dynamics_loss(
     max_lag_seconds: float | None = None,
     dynamics_mask: torch.Tensor | None = None,
     return_details: bool = False,
+    burn_in: int = 0,
 ) -> torch.Tensor | tuple[torch.Tensor, dict]:
     """
     M-step objective for fixed inferred latent states.
@@ -35,7 +36,9 @@ def latent_dynamics_loss(
         dynamics_mask=anat_mask if dynamics_mask is None else dynamics_mask,
     )
     resid = x_hat[:, :, 1:] - pred
-    loss = (resid ** 2).mean()
+    if burn_in < 0 or burn_in >= resid.shape[-1]:
+        raise ValueError("burn_in must leave at least one transition")
+    loss = (resid[..., burn_in:] ** 2).mean()
     if not return_details:
         return loss
     return loss, {"route": route, "prediction": pred, "residual": resid}

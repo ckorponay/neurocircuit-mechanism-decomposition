@@ -31,6 +31,8 @@ def build_model(cfg: dict) -> NeurocircuitMechDecomp:
         discretization_method=m.get("discretization_method", "solve"),
         n_cortical_regions=int(m.get("n_cortical_regions", 0)),
         cortical_low_rank_rank=int(m.get("cortical_low_rank_rank", 0)),
+        input_coupling=m.get("input_coupling","low_rank"),
+        temporal_kernel_size=int(m.get("temporal_kernel_size",1)),
     )
 
 

@@ -25,7 +25,14 @@ def atlas_graph(name):
 
 def fit_public(paths,out,*,atlas="public150",mode="bold",epochs=2,seed=0,
                max_frames=128,max_lag_seconds=6.,map_steps=25,outer_steps=2,
-               d_model=24,interaction_dim=8,device="cpu"):
+               d_model=24,interaction_dim=8,device="cpu",architecture="v3.5",
+               temporal_kernel_size=5):
+    if architecture not in ("v3.5","v4") or temporal_kernel_size < 1:
+        raise ValueError("Invalid architecture or temporal kernel")
+    v4=architecture=="v4"
+    kernel=temporal_kernel_size if v4 else 1
+    def history_burn(r):
+        return max(int(np.ceil(max_lag_seconds/r.tr_seconds)),kernel-1)
     if mode not in ("bold","neural") or epochs<1 or map_steps<1 or outer_steps<1:
         raise ValueError("Invalid run configuration")
     seed_all(seed)
@@ -37,7 +44,7 @@ def fit_public(paths,out,*,atlas="public150",mode="bold",epochs=2,seed=0,
     for r in records:
         r.validate(ids)
     splits=subject_split(records,seed=seed)
-    min_len=lambda r: max(24,int(np.ceil(max_lag_seconds/r.tr_seconds))+3)
+    min_len=lambda r: max(24,history_burn(r)+3)
     windows=[contiguous_window(r,max_frames,min_len(r)) for r in records]
     # Entire selected run/segment is standardized for offline retrospective modeling;
     # this is not claimed to be a real-time forecasting evaluation.
@@ -53,7 +60,8 @@ def fit_public(paths,out,*,atlas="public150",mode="bold",epochs=2,seed=0,
         lag_embedding_mode="seconds",max_lag_seconds=max_lag_seconds,
         attention_mode="edge_conditioned_sparse",legacy_oldest_first=False,
         ssm_parameterization="continuous",continuous_stability_mode="diagonal_dominant",
-        include_systemic_observation=False).to(device)
+        include_systemic_observation=False,input_coupling="diagonal" if v4 else "low_rank",
+        temporal_kernel_size=kernel).to(device)
     route=torch.as_tensor(routing,device=device)
     dyn=torch.as_tensor(dynamics,device=device)
     opt=torch.optim.Adam(model.parameters(),lr=1e-4)
@@ -89,7 +97,8 @@ def fit_public(paths,out,*,atlas="public150",mode="bold",epochs=2,seed=0,
 
     def loss(i,x):
         return latent_dynamics_loss(model,x,route,dynamics_mask=dyn,
-            tr_seconds=records[i].tr_seconds,max_lag_seconds=max_lag_seconds,return_details=True)
+            tr_seconds=records[i].tr_seconds,max_lag_seconds=max_lag_seconds,return_details=True,
+            burn_in=history_burn(records[i]) if v4 else 0)
 
     # Fit a diagonal AR coefficient on train participants only (per TR group).
     ar={}
@@ -128,7 +137,7 @@ def fit_public(paths,out,*,atlas="public150",mode="bold",epochs=2,seed=0,
         with torch.no_grad():
             _,detail=loss(i,x)
             # Ignore zero-padded lag history for metric calculation.
-            burn=int(np.ceil(max_lag_seconds/r.tr_seconds))
+            burn=history_burn(r)
             target=x[:,:,1+burn:]
             prediction=detail["prediction"][:,:,burn:]
             mse=lambda a,b:float(torch.mean((a-b)**2))
@@ -144,15 +153,18 @@ def fit_public(paths,out,*,atlas="public150",mode="bold",epochs=2,seed=0,
                 np.savez_compressed(out/f"latent-{i:05d}.npz",x_hat=x[0].cpu().numpy(),
                                     roi_ids=np.asarray(ids),tr_seconds=r.tr_seconds,
                                     A_d=est["A_d"].cpu().numpy(),B_d=est["B_d"].cpu().numpy(),
+                                    B_c=model.ssm.input_matrix().cpu().numpy(),
+                                    A_c=model.ssm.effective_A_continuous(dyn).cpu().numpy(),
                                     **{k:est["transformer"][k][0].detach().cpu().numpy()
-                                       for k in ("edge_mass","edge_lag_centroid_seconds",
+                                       for k in ("edge_mass","edge_drive_mean","edge_drive_rms","edge_lag_centroid_seconds",
                                                  "edge_lag_peak_seconds","edge_lag_concentration")})
             results.append({"path":str(paths[i]),"dataset":r.dataset,"subject":r.subject_id,
                  "run":r.run_id,"split":split,"tr_seconds":r.tr_seconds,
                  "window":[windows[i].start,windows[i].stop],**metrics})
     config=dict(atlas=atlas,mode=mode,epochs=epochs,seed=seed,max_frames=max_frames,
                 max_lag_seconds=max_lag_seconds,d_model=d_model,interaction_dim=interaction_dim,
-                map_steps=map_steps,outer_steps=outer_steps)
+                map_steps=map_steps,outer_steps=outer_steps,architecture=architecture,
+                temporal_kernel_size=kernel,input_coupling="diagonal" if v4 else "low_rank")
     torch.save({"model_state_dict":model.state_dict(),"config":config,"roi_ids":ids,
                 "routing_mask":routing,"dynamics_mask":dynamics},out/"model.pt")
     report={"mode":mode,"interpretation":("Offline BOLD one-step prediction; not inferred neural signals"
@@ -168,6 +180,8 @@ def main():
     p.add_argument("--out-dir",required=True)
     p.add_argument("--atlas",choices=["public150","cbgtc_v1"],default="public150")
     p.add_argument("--mode",choices=["bold","neural"],default="bold")
+    p.add_argument("--architecture",choices=["v3.5","v4"],default="v3.5")
+    p.add_argument("--temporal-kernel-size",type=int,default=5)
     p.add_argument("--epochs",type=int,default=2)
     p.add_argument("--max-frames",type=int,default=128)
     p.add_argument("--max-lag-seconds",type=float,default=6.)
@@ -180,7 +194,8 @@ def main():
     torch.set_num_threads(a.threads)
     fit_public(sorted(Path(a.runs).glob("*.npz")),a.out_dir,atlas=a.atlas,mode=a.mode,
          epochs=a.epochs,seed=a.seed,max_frames=a.max_frames,max_lag_seconds=a.max_lag_seconds,
-         map_steps=a.map_steps,outer_steps=a.outer_steps,device=a.device)
+         map_steps=a.map_steps,outer_steps=a.outer_steps,device=a.device,
+         architecture=a.architecture,temporal_kernel_size=a.temporal_kernel_size)
 
 if __name__=="__main__":
     main()

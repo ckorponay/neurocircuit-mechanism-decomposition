@@ -34,6 +34,8 @@ class NeurocircuitMechDecomp(nn.Module):
         n_cortical_regions: int = 0,
         cortical_low_rank_rank: int = 0,
         include_systemic_observation: bool = True,
+        input_coupling: str = "low_rank",
+        temporal_kernel_size: int = 1,
     ):
         super().__init__()
         self.ssm = LinearSSM(
@@ -44,6 +46,7 @@ class NeurocircuitMechDecomp(nn.Module):
             discretization_method=discretization_method,
             n_cortical_regions=n_cortical_regions,
             cortical_low_rank_rank=cortical_low_rank_rank,
+            input_coupling=input_coupling,
         )
         self.transformer = TransformerPropagationHead(
             d_model=d_model,
@@ -53,6 +56,7 @@ class NeurocircuitMechDecomp(nn.Module):
             attention_mode=attention_mode,
             interaction_dim=lag_interaction_dim,
             legacy_oldest_first=legacy_oldest_first,
+            temporal_kernel_size=temporal_kernel_size,
             dropout=0.0 if attention_mode == "edge_conditioned_sparse" else 0.1,
         )
         self.observation = HemodynamicObservationModel(
@@ -166,6 +170,35 @@ class NeurocircuitMechDecomp(nn.Module):
                 y_observed=y_observed,
             )
         return out
+
+    def rollout(
+        self, history: torch.Tensor, anat_mask: torch.Tensor, *,
+        steps: int, tr_seconds: float, max_lag_seconds: float | None = None,
+        dynamics_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Free-running latent rollout, using observed history only at initialization.
+
+        Returns future [B,R,steps]. Not a causal BOLD-to-neural estimator.
+        Caller must provide adequate history and use eval() for inference.
+        """
+        if history.ndim != 3 or history.shape[-1] < 1 or steps < 1:
+            raise ValueError("expected nonempty [B,R,T] history and positive steps")
+        A, B = self.dynamics_matrices(tr_seconds=tr_seconds,
+            dynamics_mask=anat_mask if dynamics_mask is None else dynamics_mask)
+        span = self.transformer.max_lag_seconds if max_lag_seconds is None else max_lag_seconds
+        from neurocircuit.models.transformer_head import n_lags_for_seconds
+        lag_count = (n_lags_for_seconds(span, tr_seconds)
+                     if self.transformer.lag_embedding_mode == "seconds" else self.transformer.n_lags)
+        keep = max(int(lag_count), self.transformer.temporal_kernel_size)
+        current = history[..., -keep:]
+        future = []
+        for _ in range(steps):
+            u = self.route_latent(current, anat_mask, tr_seconds=tr_seconds,
+                                  max_lag_seconds=max_lag_seconds, return_pi=False)["drive"][..., -1]
+            next_x = current[..., -1] @ A.T + u @ B.T
+            future.append(next_x)
+            current = torch.cat((current, next_x.unsqueeze(-1)), dim=-1)[..., -keep:]
+        return torch.stack(future, dim=-1)
 
     def forward(
         self,
