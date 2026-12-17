@@ -1,0 +1,4 @@
+
+# Locally built atlas data
+/atlas_sources/
+/atlases/cbgtc_v1/*_dseg.nii.gz

@@ -110,3 +110,23 @@ Build the same node identities in `MNI152NLin2009cAsym` for fMRIPrep cohorts. No
 3. Cortical-rank sensitivity: e.g. rank 0, 4, 8, 16.
 
 Judge these by held-out reconstruction, synthetic recovery, HCP task dissociation, test-retest reliability, TR-degradation robustness and stability of the circuit quantities of interest—not by in-sample fit alone.
+
+## Validated HCP-space build
+
+Run `bash scripts/build_cbgtc_v1_hcp.sh` from an environment
+with NumPy, SciPy and nibabel installed.
+
+Source versions are fixed by source_sha256.txt.
+The build converts CIT168 zero-based LUT indices to
+one-based image labels and renames STH to STN.
+
+Initial numerical QC:
+- 164/164 nonempty ROIs.
+- Zero hemisphere assignment errors.
+- Zero cortical network assignment mismatches.
+- No parcels losing over 10% of voxels to overlap resolution.
+- Tian-CIT168 Dice: putamen 0.895, caudate 0.647,
+  nucleus accumbens 0.339.
+- VTA: four 2-mm voxels per hemisphere; provisional
+  inclusion pending empirical reliability assessment.
+
