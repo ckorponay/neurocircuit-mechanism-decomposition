@@ -69,3 +69,7 @@ Use the existing matched vascular-cleaned run and rsHRF input workflow for
 
 This is phase 1 of an experimental rebuild; the existing public driver is not
 yet the full individualized, five-mechanism inverse model.
+
+## Ground-truth benchmark (phase 2)
+
+The independent integrated mechanism benchmark is documented in [NMD_V4_MECHANISM_BENCHMARK.md](NMD_V4_MECHANISM_BENCHMARK.md). Start with the oracle screen and use known/misspecified hemodynamics only after inspecting oracle recovery. This experimental harness does not establish mechanism identifiability.
