@@ -1,0 +1,186 @@
+"""Small student-friendly training driver; BOLD prediction is NOT neural inference."""
+from __future__ import annotations
+import argparse
+import json
+from pathlib import Path
+
+import numpy as np
+import torch
+from neurocircuit.atlas.cbgtc_v1 import canonical_roi_ids,build_routing_mask,build_dynamics_mask
+from neurocircuit.atlas.public150 import rois150,masks150
+from neurocircuit.data.public import load_run,contiguous_window,subject_split
+from neurocircuit.inference.alternating import infer_latent_and_drive_alternating
+from neurocircuit.models.model import NeurocircuitMechDecomp
+from neurocircuit.training.losses import latent_dynamics_loss
+from neurocircuit.utils.seed import seed_all
+
+
+def atlas_graph(name):
+    if name=="public150":
+        return [r.roi_id for r in rois150()],*masks150()
+    if name=="cbgtc_v1":
+        return canonical_roi_ids(),build_routing_mask(),build_dynamics_mask()
+    raise ValueError(name)
+
+
+def fit_public(paths,out,*,atlas="public150",mode="bold",epochs=2,seed=0,
+               max_frames=128,max_lag_seconds=6.,map_steps=25,outer_steps=2,
+               d_model=24,interaction_dim=8,device="cpu"):
+    if mode not in ("bold","neural") or epochs<1 or map_steps<1 or outer_steps<1:
+        raise ValueError("Invalid run configuration")
+    seed_all(seed)
+    ids,routing,dynamics=atlas_graph(atlas)
+    paths=list(map(Path,paths))
+    records=[load_run(p) for p in paths]
+    if not records:
+        raise ValueError("No runs")
+    for r in records:
+        r.validate(ids)
+    splits=subject_split(records,seed=seed)
+    min_len=lambda r: max(24,int(np.ceil(max_lag_seconds/r.tr_seconds))+3)
+    windows=[contiguous_window(r,max_frames,min_len(r)) for r in records]
+    # Entire selected run/segment is standardized for offline retrospective modeling;
+    # this is not claimed to be a real-time forecasting evaluation.
+    data=[]
+    for r,w in zip(records,windows):
+        x=r.timeseries[:,w].astype(np.float32)
+        sd=x.std(axis=1,keepdims=True)
+        if np.any(sd<=1e-8):
+            raise ValueError(f"Constant parcel: {r.run_id}")
+        data.append(torch.as_tensor((x-x.mean(axis=1,keepdims=True))/sd,device=device)[None])
+    model=NeurocircuitMechDecomp(n_regions=len(ids),n_cortical_regions=100,
+        cortical_low_rank_rank=8,d_model=d_model,lag_interaction_dim=interaction_dim,
+        lag_embedding_mode="seconds",max_lag_seconds=max_lag_seconds,
+        attention_mode="edge_conditioned_sparse",legacy_oldest_first=False,
+        ssm_parameterization="continuous",continuous_stability_mode="diagonal_dominant",
+        include_systemic_observation=False).to(device)
+    route=torch.as_tensor(routing,device=device)
+    dyn=torch.as_tensor(dynamics,device=device)
+    opt=torch.optim.Adam(model.parameters(),lr=1e-4)
+    out=Path(out)
+    out.mkdir(parents=True,exist_ok=False)
+    train=[i for i,s in enumerate(splits) if s=="train"]
+    hrs=[]
+    if mode=="neural":
+        for path,r in zip(paths,records):
+            if r.metadata.get("processing") not in ("parcel_rapidtide_cleaned","voxel_rapidtide_cleaned"):
+                raise ValueError("Neural mode requires vascular-cleaned BOLD and matched rsHRF, not raw BOLD")
+            hp=path.parent/path.stem/"rshrf"/"hrf.npz"
+            with np.load(hp,allow_pickle=False) as z:
+                if (z["roi_ids"].tolist()!=ids or not np.isclose(float(z["tr_seconds"]),r.tr_seconds)
+                    or any(str(z[k].item())!=str(getattr(r,k)) for k in
+                        ("run_id","dataset","subject_id","visit_id"))
+                    or str(z["observation"].item())!="vascular_cleaned"):
+                    raise ValueError(f"HRF identity/order/TR mismatch: {hp}")
+                h=z["hrf_kernel"]
+                if h.ndim!=2 or h.shape[0]!=len(ids) or not np.isfinite(h).all() or not np.allclose(np.abs(h).sum(1),1,atol=1e-4):
+                    raise ValueError("Invalid normalized HRF")
+                hrs.append(torch.as_tensor(h,dtype=torch.float32,device=device))
+
+    def estimate(i):
+        if mode=="bold":
+            return data[i],None
+        r=records[i]
+        # Inference optimizes states; model weights are unchanged on held-out runs.
+        result=infer_latent_and_drive_alternating(model,data[i],route,tr_seconds=r.tr_seconds,
+            hrf_kernel=hrs[i],max_lag_seconds=max_lag_seconds,dynamics_mask=dyn,
+            n_outer_steps=outer_steps,map_steps_first=map_steps,map_steps_refine=map_steps)
+        return result["x_hat"].detach(),result
+
+    def loss(i,x):
+        return latent_dynamics_loss(model,x,route,dynamics_mask=dyn,
+            tr_seconds=records[i].tr_seconds,max_lag_seconds=max_lag_seconds,return_details=True)
+
+    # Fit a diagonal AR coefficient on train participants only (per TR group).
+    ar={}
+    if mode=="bold":
+        for i in train:
+            tr=round(records[i].tr_seconds,6)
+            x=data[i][0]
+            a,b=x[:,:-1],x[:,1:]
+            num,den=(a*b).sum(1),(a*a).sum(1)
+            old=ar.get(tr,(torch.zeros_like(num),torch.zeros_like(den)))
+            ar[tr]=(old[0]+num,old[1]+den)
+        ar={k:n/d.clamp_min(1e-8) for k,(n,d) in ar.items()}
+
+    history=[]
+    rng=np.random.default_rng(seed)
+    for epoch in range(epochs):
+        model.train()
+        losses=[]
+        for i in rng.permutation(train):
+            x,_=estimate(i)
+            opt.zero_grad()
+            val,_=loss(i,x)
+            if not torch.isfinite(val):
+                raise RuntimeError("Nonfinite training loss")
+            val.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(),1.)
+            opt.step()
+            losses.append(float(val.detach()))
+        history.append(float(np.mean(losses)))
+        print(f"{mode} epoch {epoch+1}/{epochs}: {history[-1]:.6g}",flush=True)
+
+    model.eval()
+    results=[]
+    for i,(r,split) in enumerate(zip(records,splits)):
+        x,est=estimate(i)
+        with torch.no_grad():
+            _,detail=loss(i,x)
+            # Ignore zero-padded lag history for metric calculation.
+            burn=int(np.ceil(max_lag_seconds/r.tr_seconds))
+            target=x[:,:,1+burn:]
+            prediction=detail["prediction"][:,:,burn:]
+            mse=lambda a,b:float(torch.mean((a-b)**2))
+            metrics={"dynamics_mse":mse(prediction,target)}
+            if mode=="bold":
+                previous=x[:,:,burn:-1]
+                metrics["persistence_mse"]=mse(previous,target)
+                coefficient=ar.get(round(r.tr_seconds,6))
+                metrics["train_ar1_mse"]=None if coefficient is None else mse(previous*coefficient[None,:,None],target)
+            else:
+                metrics["vascular_cleaned_bold_reconstruction_mse"]=float((est["observation"]["residual"]**2).mean())
+                # Offline inferred states, not independently measured neural truth.
+                np.savez_compressed(out/f"latent-{i:05d}.npz",x_hat=x[0].cpu().numpy(),
+                                    roi_ids=np.asarray(ids),tr_seconds=r.tr_seconds,
+                                    A_d=est["A_d"].cpu().numpy(),B_d=est["B_d"].cpu().numpy(),
+                                    **{k:est["transformer"][k][0].detach().cpu().numpy()
+                                       for k in ("edge_mass","edge_lag_centroid_seconds",
+                                                 "edge_lag_peak_seconds","edge_lag_concentration")})
+            results.append({"path":str(paths[i]),"dataset":r.dataset,"subject":r.subject_id,
+                 "run":r.run_id,"split":split,"tr_seconds":r.tr_seconds,
+                 "window":[windows[i].start,windows[i].stop],**metrics})
+    config=dict(atlas=atlas,mode=mode,epochs=epochs,seed=seed,max_frames=max_frames,
+                max_lag_seconds=max_lag_seconds,d_model=d_model,interaction_dim=interaction_dim,
+                map_steps=map_steps,outer_steps=outer_steps)
+    torch.save({"model_state_dict":model.state_dict(),"config":config,"roi_ids":ids,
+                "routing_mask":routing,"dynamics_mask":dynamics},out/"model.pt")
+    report={"mode":mode,"interpretation":("Offline BOLD one-step prediction; not inferred neural signals"
+        if mode=="bold" else "Exploratory alternating E/M inference on vascular-cleaned BOLD, not validated neural recovery"),
+        "config":config,"training_loss":history,"runs":results}
+    (out/"metrics.json").write_text(json.dumps(report,indent=2,allow_nan=False)+"\n")
+    return report
+
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--runs",required=True)
+    p.add_argument("--out-dir",required=True)
+    p.add_argument("--atlas",choices=["public150","cbgtc_v1"],default="public150")
+    p.add_argument("--mode",choices=["bold","neural"],default="bold")
+    p.add_argument("--epochs",type=int,default=2)
+    p.add_argument("--max-frames",type=int,default=128)
+    p.add_argument("--max-lag-seconds",type=float,default=6.)
+    p.add_argument("--map-steps",type=int,default=25)
+    p.add_argument("--outer-steps",type=int,default=2)
+    p.add_argument("--seed",type=int,default=0)
+    p.add_argument("--device",choices=["cpu","cuda"],default="cpu")
+    p.add_argument("--threads",type=int,default=2)
+    a=p.parse_args()
+    torch.set_num_threads(a.threads)
+    fit_public(sorted(Path(a.runs).glob("*.npz")),a.out_dir,atlas=a.atlas,mode=a.mode,
+         epochs=a.epochs,seed=a.seed,max_frames=a.max_frames,max_lag_seconds=a.max_lag_seconds,
+         map_steps=a.map_steps,outer_steps=a.outer_steps,device=a.device)
+
+if __name__=="__main__":
+    main()

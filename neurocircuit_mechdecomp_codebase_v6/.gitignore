@@ -7,3 +7,8 @@
 *.egg-info/
 /build/
 /dist/
+
+# Student data and generated training output
+/public_data/
+/public_runs/
+/public_results/

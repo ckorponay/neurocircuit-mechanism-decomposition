@@ -2,3 +2,4 @@
 nibabel>=5.2,<6
 rapidtide==3.2.0
 rshrf==1.7.0
+pyfftw==0.15.0; sys_platform == "darwin" and platform_machine == "x86_64"

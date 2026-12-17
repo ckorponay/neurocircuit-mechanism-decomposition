@@ -12,6 +12,7 @@ Usage: bash scripts/setup_nmd.sh [--full | --model-only] [options]
   --venv PATH        Venv location (default: .venv in the codebase directory).
   --use-current-env  Explicitly install in the currently selected Python environment.
   --skip-atlas       Do not download/build the HCP-space atlas.
+  --public-data      Also install Open-fMIND download and BIDS extraction dependencies.
   --torch-backend auto|cpu|default
                      auto: CPU wheel on new Linux x86_64 envs, PyPI default elsewhere.
                      cpu: CPU PyTorch wheel on Linux x86_64.
@@ -23,6 +24,7 @@ HELP
 
 profile=full
 skip_atlas=0
+public_data=0
 current_env=0
 venv=.venv
 venv_set=0
@@ -33,6 +35,7 @@ while [[ $# -gt 0 ]]; do
         --full) profile=full ;;
         --model-only) profile=model-only ;;
         --skip-atlas) skip_atlas=1 ;;
+        --public-data) public_data=1 ;;
         --use-current-env) current_env=1 ;;
         --python|--venv|--torch-backend)
             arg="$1"
@@ -102,6 +105,10 @@ fi
 req=requirements.txt
 if [[ "$profile" == full ]]; then req=requirements-hemodynamics.txt; fi
 "$python_path" -m pip install -r "$req"
+if [[ "$public_data" == 1 ]]; then
+    "$python_path" -m pip install -r requirements-public.txt
+    "$python_path" -c 'import numpy, pyarrow, pandas, nibabel, requests, huggingface_hub; print("Public-data dependencies import successfully")'
+fi
 "$python_path" -m pip install --no-deps -e .
 "$python_path" -m pip check
 

@@ -1,4 +1,4 @@
-# Installing NMD v3.4
+# Installing NMD v3.5
 
 No RAPIDTIDE or rsHRF installation is assumed. From a clean checkout of the
 `optimized-portable-v3` branch, move into `neurocircuit_mechdecomp_codebase_v6`.
@@ -44,6 +44,13 @@ with system Python or an environment shared by other projects. Existing compatib
 PyTorch installations are retained. `--torch-backend default` uses the configured
 package index rather than preinstalling the Linux CPU wheel. NumPy 1.26 is
 retained for compatibility with existing Intel Mac PyTorch wheels.
+
+## Public-data student workflow
+
+Add `--public-data` to either profile to install the Hugging Face client,
+Parquet reader, requests and nibabel. For Open-fMIND-only work, combine
+`--full --public-data --skip-atlas` (or `--model-only --public-data` for
+BOLD-only work). See [PUBLIC_DATA_V3_5.md](PUBLIC_DATA_V3_5.md).
 
 ## Model only / precomputed hemodynamics
 

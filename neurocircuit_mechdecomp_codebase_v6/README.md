@@ -18,6 +18,16 @@ checks the pinned hemodynamic tools, reconstructs the 164-region atlas, and runs
 the tests. See [installation and RAP deployment](docs/INSTALLATION.md).
 The original conda instructions below refer to the legacy reference workflow.
 
+## v3.5: student public-data pilots
+
+[Public-data walkthrough](docs/PUBLIC_DATA_V3_5.md) and
+[starter notebook](examples/public_data_student.ipynb): Open-fMIND downloads,
+local OpenNeuro/fMRIPrep derivatives, a separate 150-region graph, optional
+parcel-scale RAPIDTIDE and rsHRF, participant-held-out BOLD and exploratory
+alternating neural training. Install with
+`bash scripts/setup_nmd.sh --full --public-data --skip-atlas`.
+The validated atlas and primary 164-region pipeline are unchanged.
+
 ## Documentation
 
 - **Protocol:** `docs/PROTOCOL.md` (step-by-step runbook)

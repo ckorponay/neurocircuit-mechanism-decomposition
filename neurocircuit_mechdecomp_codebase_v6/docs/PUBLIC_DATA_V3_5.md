@@ -1,0 +1,224 @@
+# v3.5: public-data student workflow
+
+This is an exploratory workflow, not a validated neural measurement. It retains
+the v3.4 HCP/UKB/PDC/CAN-BIND code and the canonical 164-region atlas. It adds
+a separate public-data atlas and a runnable subject-held-out training driver.
+
+## 1. Install
+
+From the repository's `neurocircuit_mechdecomp_codebase_v6` directory:
+
+```bash
+bash scripts/setup_nmd.sh --full --public-data --skip-atlas
+source .venv/bin/activate
+```
+
+For BOLD-only experiments, `--model-only --public-data` suffices. The 164-region
+volumetric workflow requires the HCP-space atlas:
+`bash scripts/setup_nmd.sh --full --public-data` (or build it separately with
+`bash scripts/build_cbgtc_v1_hcp.sh`). Use a fresh output directory for each
+experiment. All public data and results should remain local, not in Git.
+The example notebook is `examples/public_data_student.ipynb`.
+
+## 2. First confirm the training environment
+
+```bash
+python -m neurocircuit.scripts.public_demo --out-dir public_runs/synthetic
+python -m neurocircuit.scripts.train_public \
+  --runs public_runs/synthetic --out-dir public_results/synthetic \
+  --mode bold --epochs 1 --max-frames 40
+```
+
+This creates four synthetic participants and runs a small optimization and
+held-out evaluation. It does NOT demonstrate neural recovery. Inspect
+`public_results/synthetic/metrics.json` for each subject's split, window, TR,
+one-step BOLD MSE, persistence MSE, and train-fitted diagonal AR(1) MSE (where
+a training run has the same TR).
+
+## 3. Open-fMIND (Hugging Face)
+
+Dataset: https://huggingface.co/datasets/cbarbano/open-fmind .
+Read its data card, access requirements and dataset-specific licenses. If access
+is gated, accept the conditions on Hugging Face and authenticate locally with
+`hf auth login` (never paste your token into code, chat or Git). The download
+driver uses the documented index and exact HTTP byte ranges rather than
+downloading all the large tar shards. The index itself must be downloaded once.
+Download only ten resting-state participants to start:
+
+```bash
+python -m neurocircuit.scripts.prepare_public openfmind \
+  --out-dir public_runs/openfmind --max-runs 10 \
+  --confounds --motion-regress --max-fd-fraction 0.2
+```
+
+Optionally add `--dataset dsXXXXXX` to restrict to a single OpenNeuro source
+dataset (use its actual dataset ID). The loader pins the resolved dataset commit,
+matches Schaefer100 and Tian S3 by dataset and full run key, and verifies
+sidecar TR, timepoints, and ROI names before combining. The matched confound TSV
+is saved alongside each run when requested. Motion regression removes the
+six rigid-body motion parameters, derivatives and squares (24 columns) but
+preserves all timepoints and ROI means; the FD threshold excludes high-motion
+*runs*, never deletes timepoints. No global, WM or CSF regression, scrubbing or
+temporal filtering is silently performed. Omit motion regression for a raw
+quasiraw pilot; interpret uncorrected BOLD accordingly.
+
+The 150-region graph contains 100 Schaefer 7-network parcels, 20 striatal,
+14 thalamic, 8 hippocampal, 4 amygdala, and 4 Tian pallidal parcels. It
+deliberately distinguishes Tian anterior/posterior GP from CIT168 GPe/GPi.
+Pallidum-mediated routes are coarse hypotheses; hyperdirect, substantia nigra,
+VTA, STN and ventral pallidum mechanisms cannot be resolved with this atlas.
+The primary 164-region graph is unchanged. Both graphs keep cortical
+within-network dynamics and low-rank cortical propagation separate from the
+core routing head.
+
+Only the **quasiraw** corpus is ingested. The preproc corpus can delete frames;
+a shortened series cannot be treated as regularly sampled without the original
+frame indices. Even when the central timepoints match, the independently
+parcellated atlas arrays may differ in registration or coverage from our
+custom 164-region non-overlapping volume; never pool the two schemas.
+
+```bash
+python -m neurocircuit.scripts.train_public \
+  --runs public_runs/openfmind --out-dir public_results/openfmind_bold \
+  --atlas public150 --mode bold --epochs 2
+```
+
+**BOLD mode** learns retrospective one-step BOLD dynamics (not neural activity).
+For a fixed participant-level split the model is updated only on training
+subjects; held-out runs are evaluated after training. All runs of a
+dataset/subject stay together. The run is passed individually at its native TR
+and native length, using a bounded longest contiguous valid segment; there is
+no implicit resampling, padding across subjects, or concatenation of censored
+frames. Different datasets can reuse subject identifiers; cross-dataset
+duplicate participants must be checked independently. Offline preprocessing
+and within-run z-scoring use the whole selected segment, so this is not a
+prospective real-time forecasting test. A diagonal AR baseline is fitted on
+training runs at each TR; metrics are per run, and validation/test are not used
+for optimization. Choose hyperparameters on validation only.
+
+## 4. Optional parcel-level RAPIDTIDE and rsHRF
+
+For the pre-parcellated corpus, the native RAPIDTIDE text input supports
+channels. We write [T,R] whitespace-delimited text and supply the actual
+TR via `--datatstep`. Spatial smoothing and despeckling are explicitly off
+(no voxel neighborhoods). The regression uses a parcel-derived probe rather
+than a voxel-weighted global probe. Within-parcel vascular heterogeneity is
+lost, and the mixture of cortical and subcortical parcels influences the probe.
+This is an **experimental sensitivity analysis**, not a replacement for
+voxelwise RAPIDTIDE in the primary scientific analyses.
+
+```bash
+python -m neurocircuit.scripts.prepare_parcel_hemodynamics \
+  --runs public_runs/openfmind --out-dir public_runs/openfmind_hemo \
+  --rshrf --nprocs 1
+```
+
+Outputs retain the native RAPIDTIDE files, including the refined probe,
+per-parcel fitted delays, coefficients, R², fit masks, cleaned time series,
+and a portable `vascular_qc.npz`. Review fit fraction, lag distributions and
+residual variance before interpreting the outputs. Failed fits are not
+silently reclassified as valid vascular estimates. If rsHRF fails or a parcel
+has no estimated events/nonzero kernel, processing stops (inspect its output).
+A run must have regular original timing, at least 120 seconds, and nonconstant
+parcels. Use a high-quality run for a first test.
+
+rsHRF 1.7 estimates canon2dd HRFs from vascular-cleaned parcel BOLD, returns
+microtime kernels, and the adapter samples them at TR intervals starting at
+zero. HRF shapes are normalized to unit L1; their estimated amplitude is
+retained as a proxy, not treated as calibrated physiological gain. This
+workflow deliberately uses cleaned BOLD as the observation and no additional
+systemic subtraction. It is not the same as the main explicit vascular
+observation model with independently supplied fixed systemic inputs.
+
+```bash
+python -m neurocircuit.scripts.train_public \
+  --runs public_runs/openfmind_hemo --out-dir public_results/openfmind_neural \
+  --atlas public150 --mode neural --epochs 2 --map-steps 50 --outer-steps 2
+```
+
+**Neural mode** now connects existing model components: alternating inference
+with fixed local HRF shape on vascular-cleaned observations (E-step), followed
+by an M-step updating the Transformer and SSM on training participants'
+inferred states. On held-out participants it infers states with frozen
+weights; reports latent dynamics residual and vascular-cleaned BOLD
+reconstruction error, not neural ground truth. It exports x_hat, A_d, B_d and
+routing/lag summaries per run. These parameters require synthetic recovery,
+repeatability and task/perturbation validation before mechanistic interpretation.
+The model uses short pilot defaults (6-second lag window, 128 frames, 24 model
+dimensions); grant-scale configuration and physiologically validated windows
+should be chosen separately. `--max-frames 0` keeps the whole run. Initial HRF
+convolution uses zero prehistory and may have edge bias; inspect boundary
+sensitivity.
+
+## 5. OpenNeuro volumetric workflow
+
+OpenNeuro (https://openneuro.org/) supplies BIDS datasets. Many contain *raw*
+BOLD only. Preprocess with fMRIPrep or obtain existing preprocessed derivatives.
+For the canonical 164-region atlas built by NMD, select fMRIPrep output space
+MNI152NLin6Asym, ideally 2 mm. A BIDS derivative in MNI152NLin2009cAsym
+is not interchangeable even if the dimensions happen to match. Use an atlas
+actually defined in that space or rerun fMRIPrep in the correct space;
+resampling within one template does not transform between templates.
+
+```bash
+python -m neurocircuit.scripts.prepare_public bids \
+  --derivatives /path/to/fmriprep \
+  --atlas atlases/cbgtc_v1/cbgtc_v1_MNI152NLin6Asym_dseg.nii.gz \
+  --roi-map atlases/cbgtc_v1/cbgtc_v1_labels.tsv \
+  --space MNI152NLin6Asym --dataset dsXXXXXX --task rest \
+  --out-dir public_runs/openneuro --max-runs 10
+python -m neurocircuit.scripts.train_public --runs public_runs/openneuro \
+  --out-dir public_results/openneuro_bold --mode bold --atlas cbgtc_v1
+```
+
+The extraction validates template name, ROI coverage, affine/resampling grid,
+brain mask when present, and sidecar/header TR. NIfTI extraction currently
+holds a run in memory; it is intended for pilots, not a UKB-scale batch job.
+Only same-template nearest-neighbor resampling of label maps is permitted.
+Optional `--motion-regress` and `--max-fd-fraction` use matching fMRIPrep
+confounds if present; without these flags no extra confound regression occurs.
+For the voxelwise hemodynamic variant, use the existing
+`neurocircuit.scripts.prepare_hemodynamics` command (see
+[HCP_HEMODYNAMIC_ADAPTER.md](HCP_HEMODYNAMIC_ADAPTER.md)). The atlas and output
+BOLD must be on the same spatial grid; resample the atlas within the template
+as needed before that command. Run RAPIDTIDE and prepare its cleaned ROI
+matrix, then import the result and fit rsHRF:
+
+```bash
+python -m neurocircuit.scripts.import_voxel_hemodynamics \
+   --run public_runs/openneuro/run-00000.npz \
+   --prepared /path/to/that/runs/prepare_hemodynamics/output \
+   --out-dir public_runs/openneuro_hemo
+# Repeat for each selected participant with matching output directory.
+python -m neurocircuit.scripts.train_public --runs public_runs/openneuro_hemo \
+   --out-dir public_results/openneuro_neural --atlas cbgtc_v1 --mode neural
+```
+
+The bridge checks the prior prepare_hemodynamics provenance (input path, TR
+and ROI schema hash) against the original portable run. It does not double
+regress vascular components. Full explicit systemic-waveform inference remains
+available in the existing model library and fixed-hemodynamics interface.
+Before a large-scale run, compare parcel and voxel correction on the same
+subjects, check parcel coverage (particularly VTA and other small nuclei),
+and validate known synthetic mechanisms and reliability across repeats.
+
+## Scope of validation
+
+Synthetic tests cover schema matching, lossless portable run storage, BIDS
+extraction, timing, subject splits, range handling, HRF interpolation grid,
+motion regression, BOLD training and alternating neural training. The actual
+RAPIDTIDE 3.2.0 text CLI and rsHRF 1.7.0 were run on synthetic parcel time
+series. A live Open-fMIND download could not be completed from the development
+environment (network timeout); the downloader follows its published data
+card. Real dataset sidecars and empirical model performance remain to be
+verified. The Docker/RAP environment and full real-volume preprocessing
+were not tested as part of v3.5.
+
+## Atlas and API references
+
+- Schaefer 2018 100-parcel seven-network label names are from the official
+  CBIG Schaefer2018 order table (the same source already used by the v3.4
+  atlas build): https://github.com/ThomasYeoLab/CBIG/tree/master/stable_projects/brain_parcellation/Schaefer2018_LocalGlobal .
+- Tian 2020 Scale III atlas: https://github.com/yetianmed/subcortex .
+- RAPIDTIDE CLI: https://rapidtide.readthedocs.io/en/stable/usage_rapidtide.html .
+- rsHRF: https://github.com/BIDS-Apps/rsHRF .

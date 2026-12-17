@@ -95,3 +95,7 @@ Outputs will land in `outputs/pilot50/`.
 For an end-to-end overview (preprocessing → training → extracting routing/lag metrics), see:
 
 - `docs/PROTOCOL.md`
+
+## Public-data experiments (v3.5)
+
+See the [student Open-fMIND / OpenNeuro walkthrough](neurocircuit_mechdecomp_codebase_v6/docs/PUBLIC_DATA_V3_5.md) and [starter notebook](neurocircuit_mechdecomp_codebase_v6/examples/public_data_student.ipynb). The public 150-region atlas is intentionally separate from the 164-region mechanistic atlas.

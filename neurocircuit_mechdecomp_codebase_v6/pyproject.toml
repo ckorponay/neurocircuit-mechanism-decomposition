@@ -21,11 +21,16 @@ dependencies = [
 
 [project.optional-dependencies]
 test = ["pytest>=7"]
+public = ["nibabel>=5.2,<6", "pandas>=2.0", "pyarrow>=14,<20", "requests>=2.31", "huggingface-hub>=0.25"]
 hemodynamics = [
   "nibabel>=5.2,<6",
   "rapidtide==3.2.0",
+  'pyfftw==0.15.0; sys_platform == "darwin" and platform_machine == "x86_64"',
   "rshrf==1.7.0",
 ]
 
 [tool.setuptools.packages.find]
 include = ["neurocircuit", "neurocircuit.*"]
+
+[tool.setuptools.package-data]
+"neurocircuit.atlas" = ["schaefer100_labels.txt"]

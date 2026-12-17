@@ -1,0 +1,194 @@
+from dataclasses import replace
+import gzip
+import json
+import numpy as np
+import pytest
+import torch
+
+from neurocircuit.atlas.public150 import rois150, order150, masks150
+from neurocircuit.data.public import save_run,load_run,subject_split,contiguous_window,extract_bids_run
+from neurocircuit.data.schema import TimeseriesRecord
+from neurocircuit.data.openfmind import combine_run,read_range
+from neurocircuit.preprocessing.parcel_hemodynamics import load_rshrf_mat
+from neurocircuit.scripts.train_public import fit_public
+
+
+def records():
+    ids=[r.roi_id for r in rois150()]
+    rng=np.random.default_rng(0)
+    return [TimeseriesRecord(str(i),"none","run-rest","test",1.,
+        rng.normal(size=(150,40)).astype(np.float32),ids,metadata={"processing":"synthetic"})
+        for i in range(4)]
+
+
+def test_graph_labels_and_paths():
+    rois=rois150()
+    c=[r.source_label for r in rois[:100]]
+    t=[r.source_label for r in rois[100:]]
+    assert order150(c[::-1],t[::-1]) == (list(range(99,-1,-1)),list(range(49,-1,-1)))
+    with pytest.raises(ValueError):
+        order150(c,t[:-1]+["GPi-lh"])
+    mask,dyn=masks150()
+    ids={r.roi_id:i for i,r in enumerate(rois)}
+    assert mask[ids["S_L_PutVA"],ids["GP_L_Ant"]]
+    assert mask[ids["Th_L_VAi"],ids["S_R_CauBody"]]
+    assert not np.any(np.diag(mask))
+    assert np.all(dyn[mask])
+    assert not mask[:100,:100].any() and dyn[:100,:100].any()
+
+
+def test_splits_and_contiguous(tmp_path):
+    recs=records()
+    recs.append(replace(recs[0],run_id="run-2"))
+    splits=subject_split(recs,seed=17)
+    assert splits[0]==splits[-1] and set(splits)=={"train","validation","test"}
+    valid=np.ones(40,bool);valid[12:18]=False
+    r=replace(recs[0],valid_mask=valid)
+    assert contiguous_window(r,10,5)==slice(18,28)
+    p=save_run(tmp_path/"record.npz",r)
+    assert np.array_equal(load_run(p).timeseries,r.timeseries)
+    assert np.array_equal(load_run(p).valid_mask,r.valid_mask)
+
+
+def test_fmind_nifti_and_order():
+    nib=pytest.importorskip("nibabel")
+    rois=rois150()
+    def dataset(rs):
+        a=np.broadcast_to(np.arange(len(rs),dtype=np.float32)[:,None,None,None],(len(rs),1,1,6)).copy()
+        return gzip.compress(nib.Nifti1Image(a,np.eye(4)).to_bytes()), {
+            "RepetitionTime":.8,"ROILabels":[r.source_label for r in rs]}
+    c,cm=dataset(rois[:100][::-1]); t,tm=dataset(rois[100:][::-1])
+    rec=combine_run(c,t,cm,tm,dataset="ds1",sub="01",ses="none",key="run")
+    assert rec.timeseries.shape==(150,6)
+    assert rec.timeseries[0,0]==99 and rec.timeseries[100,0]==49
+    with pytest.raises(ValueError):
+        combine_run(c,t,cm,{**tm,"NVolumesRemoved":2},dataset="ds1",sub="01",ses="none",key="run")
+
+
+def test_ranges_fail_closed():
+    class Res:
+        status_code=200
+        headers={}
+        def __enter__(self): return self
+        def __exit__(self,*args): pass
+        def raise_for_status(self): pass
+    class Session:
+        def get(self,*args,**kwargs):
+            assert kwargs["stream"]
+            return Res()
+    with pytest.raises(RuntimeError):
+        read_range({"shard":"test.tar","offset":10,"size":20},"https://example.com",Session())
+
+
+def test_bids_space_and_coverage(tmp_path):
+    nib=pytest.importorskip("nibabel")
+    atlas=tmp_path/"atlas_space-MNI152NLin6Asym_dseg.nii.gz"
+    labels=np.array([1,2],np.int16).reshape((2,1,1))
+    nib.save(nib.Nifti1Image(labels,np.eye(4)),atlas)
+    roi=tmp_path/"map.tsv";roi.write_text("roi_id\tlabel\na\t1\nb\t2\n")
+    bold=tmp_path/"sub-1_task-rest_space-MNI152NLin6Asym_desc-preproc_bold.nii.gz"
+    data=np.arange(24,dtype=np.float32).reshape(2,1,1,12)
+    img=nib.Nifti1Image(data,np.eye(4));img.header.set_xyzt_units("mm","sec")
+    nib.save(img,bold)
+    r=extract_bids_run(bold,atlas,roi,dataset="ds",atlas_space="MNI152NLin6Asym")
+    assert np.array_equal(r.timeseries,data.reshape(2,12))
+    with pytest.raises(ValueError):
+        extract_bids_run(bold,atlas,roi,dataset="ds",atlas_space="MNI152NLin2009cAsym")
+
+
+def test_rshrf_sampling(tmp_path):
+    from scipy.io import savemat
+    p=tmp_path/"hrf.mat"
+    h=np.tile(np.arange(10)[:,None],(1,2))
+    savemat(p,{"para":{"TR":.9,"dt":.3},"hrfa":h,"event_number":[2,3]})
+    shape,gain,events=load_rshrf_mat(p,.9,2)
+    assert shape.shape==(2,4) and np.allclose(shape[0],np.array([0,3,6,9])/18)
+    assert np.allclose(gain,18)
+    with pytest.raises(ValueError): load_rshrf_mat(p,1.,2)
+
+
+def test_training_bold_and_neural(tmp_path):
+    torch.set_num_threads(1)
+    paths=[save_run(tmp_path/f"run-{i}.npz",r) for i,r in enumerate(records())]
+    report=fit_public(paths,tmp_path/"bold",epochs=1,max_frames=30,max_lag_seconds=2,d_model=8,interaction_dim=4)
+    assert all("persistence_mse" in row for row in report["runs"])
+    assert (tmp_path/"bold"/"model.pt").is_file()
+    for i,(p,r) in enumerate(zip(paths,records())):
+        r=replace(r,metadata={"processing":"parcel_rapidtide_cleaned"})
+        save_run(p,r)
+        folder=tmp_path/p.stem/"rshrf";folder.mkdir(parents=True)
+        h=np.zeros((150,3),np.float32);h[:,1]=1
+        np.savez_compressed(folder/"hrf.npz",hrf_kernel=h,roi_ids=r.roi_ids,
+            tr_seconds=r.tr_seconds,run_id=r.run_id,subject_id=r.subject_id,
+            dataset=r.dataset,visit_id=r.visit_id,observation="vascular_cleaned")
+    report=fit_public(paths,tmp_path/"neural",mode="neural",epochs=1,max_frames=30,
+                      max_lag_seconds=2,map_steps=2,outer_steps=1,d_model=8,interaction_dim=4)
+    assert all("vascular_cleaned_bold_reconstruction_mse" in row for row in report["runs"])
+    assert len(list((tmp_path/"neural").glob("latent-*.npz")))==4
+
+
+def test_motion_qc_preserves_frame_count():
+    pd=pytest.importorskip("pandas")
+    from neurocircuit.data.public import motion_qc
+    r=records()[0]
+    m=np.linspace(-1,1,40)
+    x=r.timeseries+3*m
+    r=replace(r,timeseries=x.astype(np.float32))
+    df=pd.DataFrame({c:m for c in ("trans_x","trans_y","trans_z","rot_x","rot_y","rot_z")})
+    df["framewise_displacement"]=np.r_[np.nan,np.zeros(39)]
+    out=motion_qc(r,df,regress=True)
+    assert out.timeseries.shape==r.timeseries.shape
+    assert np.allclose(out.timeseries.mean(1),r.timeseries.mean(1),atol=1e-6)
+    assert np.max(np.abs(out.timeseries @ m))<1e-4
+
+
+def test_fmind_indexed_download(tmp_path,monkeypatch):
+    pd=pytest.importorskip("pandas")
+    try:
+        import pyarrow
+    except ImportError:
+        pytest.skip("Install the compatible Parquet reader via --public-data")
+    nib=pytest.importorskip("nibabel")
+    hub=pytest.importorskip("huggingface_hub")
+    requests=pytest.importorskip("requests")
+    from neurocircuit.data.openfmind import download_runs
+    from io import BytesIO
+    import types
+    rows=[];payloads={};offset=0
+    for atlas,rs in [("schaefer100",rois150()[:100]),("tians3",rois150()[100:])]:
+        a=np.ones((len(rs),1,1,30),np.float32)
+        payload={
+            "nii.gz":gzip.compress(nib.Nifti1Image(a,np.eye(4)).to_bytes()),
+            "json":json.dumps({"ROILabels":[r.source_label for r in rs],"RepetitionTime":.8}).encode()
+        }
+        for ext,b in payload.items():
+            rows.append(dict(atlas=atlas,task_type="rest",dataset="ds000001",sub="01",ses="none",
+                key="ds000001_sub-01_task-rest_atlas-"+atlas,ext=ext,shard="part.tar",offset=offset,size=len(b)))
+            payloads[f"bytes={offset}-{offset+len(b)-1}"]=b
+            offset+=len(b)
+    index=tmp_path/"index.parquet";pd.DataFrame(rows).to_parquet(index)
+    class API:
+        def dataset_info(self,*a,**k): return types.SimpleNamespace(sha="mocksha")
+    class Session:
+        headers={}
+        def __enter__(self):return self
+        def __exit__(self,*a):pass
+        def get(self,url,headers,**kw):
+            raw=payloads[headers["Range"]]
+            class Response:
+                status_code=206
+                def __enter__(self):return self
+                def __exit__(self,*a):pass
+                def raise_for_status(self):pass
+            response=Response()
+            response.headers={"Content-Range":headers["Range"].replace("="," ")+"/"+str(offset)}
+            response.raw=BytesIO(raw)
+            return response
+    monkeypatch.setattr(hub,"HfApi",API)
+    monkeypatch.setattr(hub,"get_token",lambda:None)
+    monkeypatch.setattr(requests,"Session",Session)
+    paths=download_runs(tmp_path/"runs",max_runs=1,index_path=index)
+    assert len(paths)==1
+    rec=load_run(paths[0])
+    assert rec.timeseries.shape==(150,30)
+    assert rec.metadata["dataset_revision"]=="mocksha"
