@@ -7,11 +7,11 @@ name = "neurocircuit-mechdecomp"
 version = "0.1.0"
 description = "Transformer–SSM architecture for neurocircuit mechanism decomposition from fMRI"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.10,<3.13"
 license = {text = "MIT"}
 authors = [{name = "Cole Korponay"}]
 dependencies = [
-  "numpy>=1.24",
+  "numpy>=1.26,<2",
   "scipy>=1.10",
   "torch>=2.2",
   "einops>=0.7",
@@ -19,5 +19,13 @@ dependencies = [
   "tqdm>=4.66",
 ]
 
-[tool.setuptools]
-packages = ["neurocircuit"]
+[project.optional-dependencies]
+test = ["pytest>=7"]
+hemodynamics = [
+  "nibabel>=5.2,<6",
+  "rapidtide==3.2.0",
+  "rshrf==1.7.0",
+]
+
+[tool.setuptools.packages.find]
+include = ["neurocircuit", "neurocircuit.*"]

@@ -81,3 +81,30 @@ def test_weighted_delay_and_roi_map_parser(tmp_path: Path):
     ids, labels = load_roi_label_map(p)
     assert ids == ["C_0", "S_0"]
     np.testing.assert_array_equal(labels, [1, 2])
+
+
+def test_missing_rapidtide_reports_setup_instructions(monkeypatch, capsys):
+    import pytest
+    from neurocircuit.preprocessing import rapidtide_adapter as adapter
+
+    monkeypatch.setattr(adapter.shutil, "which", lambda _name: None)
+    with pytest.raises(FileNotFoundError, match="setup_nmd.sh --full"):
+        adapter.run_rapidtide(["rapidtide", "in.nii.gz", "out"])
+
+
+def test_rapidtide_dry_run_needs_no_external_install(monkeypatch):
+    from neurocircuit.preprocessing import rapidtide_adapter as adapter
+
+    def unexpected_lookup(*args):
+        raise AssertionError("Dry run must not require RAPIDTIDE")
+    monkeypatch.setattr(adapter.shutil, "which", unexpected_lookup)
+    adapter.run_rapidtide(["rapidtide", "in.nii.gz", "out"], dry_run=True)
+
+
+def test_rshrf_text_input_is_comma_delimited(tmp_path):
+    from neurocircuit.scripts.prepare_hemodynamics import _write_rshrf_inputs
+    matrix = np.arange(12, dtype=float).reshape(4, 3)
+    path = _write_rshrf_inputs(tmp_path, matrix)
+    np.testing.assert_array_equal(np.load(path), matrix)
+    np.testing.assert_array_equal(np.loadtxt(path.with_suffix(".tsv"), delimiter="\t"), matrix)
+    np.testing.assert_array_equal(np.loadtxt(path.with_suffix(".txt"), delimiter=","), matrix)

@@ -97,9 +97,19 @@ def _save_hemodynamics(
     np.savez_compressed(out, **payload)
 
 
+def _write_rshrf_inputs(out_dir: Path, matrix: np.ndarray) -> Path:
+    """Write portable arrays and the comma-delimited .txt accepted by rsHRF 1.7."""
+    stem = out_dir / "rshrf_input_cleaned_roi_TxR"
+    np.save(stem.with_suffix(".npy"), matrix.astype(np.float32))
+    np.savetxt(stem.with_suffix(".tsv"), matrix, delimiter="\t", fmt="%.8g")
+    np.savetxt(stem.with_suffix(".txt"), matrix, delimiter=",", fmt="%.8g")
+    return stem.with_suffix(".npy")
+
+
 def _run_command_template(template: str, *, rshrf_input: Path, out_dir: Path, tr: float, roi_schema: Path) -> None:
     command = template.format(
         input=str(rshrf_input),
+        input_txt=str(rshrf_input.with_suffix(".txt")),
         out_dir=str(out_dir),
         tr=str(tr),
         roi_schema=str(roi_schema),
@@ -149,7 +159,7 @@ def main() -> None:
 
     # rsHRF bridge. We deliberately do not hard-code an unstable package-internal API.
     ap.add_argument("--hrf-kernel", default=None, help="Existing rsHRF HRF matrix [R,K] or [K,R]; if supplied, final NPZ is written")
-    ap.add_argument("--rshrf-command-template", default=None, help="Optional shell template using {input}, {out_dir}, {tr}, {roi_schema}")
+    ap.add_argument("--rshrf-command-template", default=None, help="Optional shell template using {input} (NPY), {input_txt} (rsHRF text), {out_dir}, {tr}, {roi_schema}")
     ap.add_argument("--rshrf-output-hrf", default=None, help="HRF matrix produced by --rshrf-command-template")
     args = ap.parse_args()
 
@@ -251,9 +261,7 @@ def main() -> None:
             )
         if not np.isfinite(rshrf_matrix).all():
             raise ValueError("rsHRF ROI matrix contains NaN/inf; check ROI coverage")
-        rshrf_input = out_dir / "rshrf_input_cleaned_roi_TxR.npy"
-        np.save(rshrf_input, rshrf_matrix.astype(np.float32))
-        np.savetxt(out_dir / "rshrf_input_cleaned_roi_TxR.tsv", rshrf_matrix, delimiter="\t", fmt="%.8g")
+        rshrf_input = _write_rshrf_inputs(out_dir, rshrf_matrix)
     else:
         print(
             "WARNING: RAPIDTIDE cleaned BOLD is absent. Vascular maps were prepared, "
@@ -310,6 +318,7 @@ def main() -> None:
         "bold_summary": args.bold_summary,
         "rapidtide_outputs": {k: (str(v) if v is not None else None) for k, v in outputs.__dict__.items()},
         "r2_definition": r2_definition,
+        "rshrf_input_txt": str(rshrf_input.with_suffix(".txt").resolve()) if rshrf_input is not None else None,
         "hrf_kernel_source": str(hrf_path.resolve()) if hrf_path is not None else None,
         "hemodynamics_npz": str(hemo_path.resolve()) if hemo_path is not None else None,
     }
@@ -318,7 +327,7 @@ def main() -> None:
     print(f"Prepared RAPIDTIDE physiology for R={len(canonical_ids)}, T={systemic.shape[0]}")
     print(f"ROI schema hash: {roi_schema_hash(canonical_ids)}")
     if rshrf_input is not None:
-        print(f"rsHRF-ready cleaned ROI matrix: {rshrf_input}")
+        print(f"rsHRF 1.7 CLI input (comma-delimited): {rshrf_input.with_suffix('.txt')}")
     if hemo_path is not None:
         print(f"Final NMD hemodynamics: {hemo_path}")
     else:

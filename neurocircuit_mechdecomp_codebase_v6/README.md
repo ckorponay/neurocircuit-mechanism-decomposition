@@ -7,6 +7,16 @@ Cole Korponay (2026)
 
 ## Quick start
 
+```bash
+bash scripts/setup_nmd.sh --full
+source .venv/bin/activate
+```
+
+For model-only work use `--model-only`; for environments where atlas files
+will be staged separately use `--full --skip-atlas`. The full setup installs and
+checks the pinned hemodynamic tools, reconstructs the 164-region atlas, and runs
+the tests. See [installation and RAP deployment](docs/INSTALLATION.md).
+The original conda instructions below refer to the legacy reference workflow.
 
 ## Documentation
 

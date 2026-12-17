@@ -1,5 +1,11 @@
 # HCP-YA hemodynamic adapter: RAPIDTIDE + rsHRF -> NMD
 
+## Install preprocessing tools
+
+Run `bash scripts/setup_nmd.sh --full` from this codebase to install the pinned tools,
+verify their command-line entry points, construct the HCP atlas and run tests.
+See [INSTALLATION.md](INSTALLATION.md) for model-only and container profiles.
+
 The model expects all quantities in the **same fixed ROI identity/order** as the neural input. Production preprocessing is implemented in:
 
 ```text
@@ -61,6 +67,7 @@ vascular_amplitude.npy                [R]
 rapidtide_r2.npy                       [R]  # if lfofilterR exists
 rshrf_input_cleaned_roi_TxR.npy       [T,R]
 rshrf_input_cleaned_roi_TxR.tsv       [T,R]
+rshrf_input_cleaned_roi_TxR.txt       [T,R]  comma-delimited, rsHRF 1.7 CLI
 hemodynamics_provenance.json
 ```
 
@@ -112,7 +119,14 @@ The demo HCP converter in the original repository can refit KMeans supervoxels i
 
 ## rsHRF bridge
 
-rsHRF accepts image data or observation-by-voxel matrices. The wrapper therefore exports the RAPIDTIDE-cleaned fixed-ROI matrix as `[T,R]`. Run rsHRF on that matrix using the selected reproducible rsHRF workflow and export the resulting HRF kernels as `[R,K]` (or `[K,R]`; the wrapper detects/transposes the latter).
+rsHRF accepts image data or observation-by-voxel matrices. The wrapper exports the RAPIDTIDE-cleaned fixed-ROI matrix `[T,R]` in NPY, TSV and comma-delimited TXT formats. **Use the comma-delimited TXT for rsHRF 1.7.0**: its text loader expects comma-separated values and its CLI requires the `.txt` suffix. For one HCP-YA example:
+
+```bash
+rsHRF /path/to/rshrf_input_cleaned_roi_TxR.txt /path/to/rshrf_outputs \
+  --no-bids --TR 0.72 --estimation canon2dd --n_jobs 2
+```
+
+This command has been smoke-tested on a small synthetic three-ROI matrix. The resulting MAT file still requires conversion/validation of HRF kernels, including their microtime sampling interval (TR / T), before NMD uses them. Export validated kernels at the model's sampling interval as `[R,K]` (or `[K,R]`; the wrapper detects/transposes the latter).
 
 Then rerun `prepare_hemodynamics` **without** `--run-rapidtide`, adding:
 
@@ -140,7 +154,7 @@ roi_schema_hash            scalar
 tr_seconds                 scalar
 ```
 
-An optional `--rshrf-command-template` hook is provided for a site-specific/containerized rsHRF invocation, with placeholders `{input}`, `{out_dir}`, `{tr}`, and `{roi_schema}`. We intentionally do not hard-code an rsHRF package-internal API because the maintained rsHRF project currently exposes a BIDS-App workflow and its implementation interface may evolve.
+An optional `--rshrf-command-template` hook is provided for a site-specific/containerized rsHRF invocation, with placeholders `{input}` (NPY, backward compatible), `{input_txt}` (comma-delimited TXT), `{out_dir}`, `{tr}`, and `{roi_schema}`. We intentionally do not hard-code an rsHRF package-internal API because the maintained rsHRF project currently exposes a BIDS-App workflow and its implementation interface may evolve.
 
 ## Storage policy
 

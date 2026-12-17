@@ -2,6 +2,18 @@
 
 ## Quick start
 
+For the latest portable branch, move into the codebase first:
+```bash
+cd neurocircuit_mechdecomp_codebase_v6
+bash scripts/setup_nmd.sh --full
+source .venv/bin/activate
+```
+
+The full setup includes the pinned RAPIDTIDE and rsHRF tools, verified HCP-space
+164-region atlas construction, and unit tests. Use `--model-only` for precomputed
+inputs, or `--full --skip-atlas` to defer atlas download. See
+[installation and RAP deployment](neurocircuit_mechdecomp_codebase_v6/docs/INSTALLATION.md).
+The original conda instructions below refer to the legacy reference workflow.
 
 ## Documentation
 

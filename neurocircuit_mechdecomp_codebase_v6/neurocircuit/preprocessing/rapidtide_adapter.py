@@ -6,6 +6,7 @@ from typing import Sequence
 import csv
 import gzip
 import shlex
+import shutil
 import subprocess
 
 import numpy as np
@@ -72,6 +73,13 @@ def run_rapidtide(command: Sequence[str], *, dry_run: bool = False) -> None:
     print(f"RAPIDTIDE command:\n{printable}")
     if dry_run:
         return
+    if not command or shutil.which(str(command[0])) is None:
+        executable = str(command[0]) if command else "rapidtide"
+        raise FileNotFoundError(
+            f"RAPIDTIDE executable not found: {executable}. "
+            "Run 'bash scripts/setup_nmd.sh --full' and activate the resulting environment, "
+            "or pass --rapidtide-executable /path/to/rapidtide."
+        )
     subprocess.run(list(command), check=True)
 
 

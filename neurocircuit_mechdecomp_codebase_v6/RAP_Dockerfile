@@ -1,6 +1,22 @@
+# Build from the repository root:
+# docker build -f neurocircuit_mechdecomp_codebase_v6/RAP_Dockerfile -t nmd:full .
 FROM pytorch/pytorch:2.7.1-cuda12.8-cudnn9-runtime
+
+ARG NMD_PROFILE=full
+ENV MPLBACKEND=Agg QT_QPA_PLATFORM=offscreen PYTHONUNBUFFERED=1
 WORKDIR /opt/nmd
 COPY . /opt/nmd
-RUN pip install --no-cache-dir einops pyyaml numpy pytest
+WORKDIR /opt/nmd/neurocircuit_mechdecomp_codebase_v6
+# RAPIDTIDE has Qt/graphics-related dependencies even for command-line workflows.
+RUN case "$NMD_PROFILE" in \
+      full) apt-get update && apt-get install -y --no-install-recommends \
+              libgl1 libegl1 libglib2.0-0 libxkbcommon0 libdbus-1-3 \
+              && rm -rf /var/lib/apt/lists/* ;; \
+      model-only) : ;; \
+      *) echo "NMD_PROFILE must be full or model-only" >&2; exit 2 ;; \
+    esac
+# Atlas source data is excluded; build it separately from checksum-verified
+# inputs and stage it on RAP before running preprocessing.
+RUN bash scripts/setup_nmd.sh "--$NMD_PROFILE" --use-current-env --skip-atlas
 ENV PYTHONPATH=/opt/nmd/neurocircuit_mechdecomp_codebase_v6
-CMD ["python", "-m", "pytest", "-q", "neurocircuit_mechdecomp_codebase_v6/tests"]
+CMD ["python", "-m", "pytest", "-q", "tests"]
