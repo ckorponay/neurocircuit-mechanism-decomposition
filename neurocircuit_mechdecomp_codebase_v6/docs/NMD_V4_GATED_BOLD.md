@@ -199,3 +199,6 @@ candidate gate, and continuing to treat HRF inference, latent
 uncertainty, and candidate identification as open problems. They do
 not warrant enabling gated routing for all public-data runs or
 interpreting BOLD-derived delay as actual neuronal conduction delay.
+
+See also [the public-data empirical benchmark](NMD_V4_EMPIRICAL_BENCHMARK.md) for the
+matched BOLD/latent inference comparisons, stability checks and empirical gate ablations.
