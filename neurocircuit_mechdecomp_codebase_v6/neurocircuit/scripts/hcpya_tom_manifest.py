@@ -59,8 +59,18 @@ def inventory(cleaned_root, afni_root, min_frames=400):
         for run in RUNS:
             short=run.removeprefix("rfMRI_")
             p=runs.get(run)
-            pre=afni/short/f"{sid}_Clean_{run}.nii.gz"
-            censor=afni/short/f"motion_{sid}_censor.1D"
+            # Legacy REST1_LR AFNI volumes were stored at the root, while
+            # the other three acquisitions have run-specific directories.
+            # Only REST1_LR may use that root: never borrow its censor from
+            # another acquisition. Prefer a run-specific path when present.
+            candidates=[afni/short]
+            if short=="REST1_LR":
+                candidates.append(afni)
+            def locate(name):
+                return next((d/name for d in candidates if (d/name).is_file()),
+                            candidates[0]/name)
+            pre=locate(f"{sid}_Clean_{run}.nii.gz")
+            censor=locate(f"motion_{sid}_censor.1D")
             start=stop=0
             status="missing_cleaned"
             if p:
@@ -104,6 +114,10 @@ def main():
         if r["cleaned"]:clean_groups.setdefault(r["subject_id"],set()).add(r["run_id"])
     summary=dict(cleaned_runs=cleaned_counts,complete_cleaned_subjects=sum(len(v)==4 for v in clean_groups.values()),
         statuses={s:sum(r["status"]==s for r in rows) for s in sorted({r["status"] for r in rows})},
+        statuses_by_run={run:{s:sum(r["run_id"]==run and r["status"]==s for r in rows)
+            for s in sorted({r["status"] for r in rows})} for run in RUNS},
+        pre_rapidtide_companions_by_run={run:sum(r["run_id"]==run and bool(r["pre_rapidtide"]) for r in rows)
+            for run in RUNS},
         eligible_four_run_subjects=len(eligible),minimum_uncensored_frames=a.min_frames,
         pre_rapidtide_companions=sum(bool(r["pre_rapidtide"]) for r in rows),requested_subjects=a.n_subjects)
     (out/"inventory_summary.json").write_text(json.dumps(summary,indent=2)+"\n")

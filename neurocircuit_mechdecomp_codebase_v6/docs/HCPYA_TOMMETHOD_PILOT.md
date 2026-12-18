@@ -21,7 +21,11 @@ pre-RIPTiDe directory. The expected paths are:
 * `AFNI_ROOT/REST1_LR/motion_SUBJECT_censor.1D` (one 0/1 per original TR)
 * Optional companion `AFNI_ROOT/REST1_LR/SUBJECT_Clean_rfMRI_REST1_LR.nii.gz`
 
-Other REST runs follow the same convention. Verify the provenance and
+REST1_LR also supports the historical root-level AFNI layout, e.g.
+`AFNI_ROOT/SUBJECT_Clean_rfMRI_REST1_LR.nii.gz` and, if present,
+`AFNI_ROOT/motion_SUBJECT_censor.1D`. The root-level fallback is **only** for REST1_LR.
+Run-specific files take precedence; root censor names are not assumed to belong to other runs.
+Other REST runs follow the usual subdirectory convention. Verify the provenance and
 affine of all images on the real cluster. From the inner codebase:
 
 ```bash

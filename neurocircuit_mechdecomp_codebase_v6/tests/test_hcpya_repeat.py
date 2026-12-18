@@ -133,3 +133,33 @@ def test_tom_prepare_manifest_and_window_validation(tmp_path,monkeypatch):
     assert rec.roi_ids==canonical_roi_ids() and rec.metadata["window_start"]==510
     assert rec.metadata["motion_censoring"] and not rec.metadata["paired_pre_rapidtide"]
     assert rec.timeseries.shape==(164,690)
+
+
+def test_tom_root_level_rest1_lr_fallback(tmp_path):
+    from neurocircuit.scripts.hcpya_tom_manifest import inventory
+    root,afni=tmp_path/"clean",tmp_path/"afni"
+    sid="999997";afni.mkdir()
+    # Historical REST1_LR layout differs from the other three acquisitions.
+    (afni/f"{sid}_Clean_rfMRI_REST1_LR.nii.gz").touch()
+    np.savetxt(afni/f"motion_{sid}_censor.1D",np.ones(1200,int),fmt="%d")
+    for run in RUNS:
+        short=run.removeprefix("rfMRI_")
+        dst=root/short;dst.mkdir(parents=True)
+        (dst/f"rapidtide_{sid}_{short}_desc-lfofilterCleaned_bold.nii.gz").touch()
+        if short in ("REST1_RL","REST2_LR"):
+            src=afni/short;src.mkdir()
+            np.savetxt(src/f"motion_{sid}_censor.1D",np.ones(1200,int),fmt="%d")
+    rows={r["run_id"]:r for r in inventory(root,afni)}
+    assert rows["rfMRI_REST1_LR"]["status"]=="eligible"
+    assert rows["rfMRI_REST1_LR"]["pre_rapidtide"]==str(afni/f"{sid}_Clean_rfMRI_REST1_LR.nii.gz")
+    assert rows["rfMRI_REST1_LR"]["censor"]==str(afni/f"motion_{sid}_censor.1D")
+    # A different run must not accidentally use an ambiguous root-level vector.
+    assert rows["rfMRI_REST2_RL"]["status"]=="missing_censor"
+    # An explicit REST1_LR censor takes precedence if it exists.
+    (afni/"REST1_LR").mkdir()
+    v=np.ones(1200,int);v[100]=0
+    nested=afni/"REST1_LR"/f"motion_{sid}_censor.1D"
+    np.savetxt(nested,v,fmt="%d")
+    found=inventory(root,afni)[0]
+    assert found["censor"]==str(nested)
+    assert found["span_start"]==101
