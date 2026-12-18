@@ -12,7 +12,7 @@ from neurocircuit.synthetic.mechanism_world import _impulse_hrf, _convolve, _vas
 
 N=5
 TRIPLET=(3,0,2)
-SCENARIOS=("baseline","null","gating","source","modulator","pathway","receiver","lag","additive","recurrent","vascular","no_gate","scale_alias","combined")
+SCENARIOS=("baseline","null","gating","source","modulator","pathway","receiver","lag","additive","recurrent","vascular","no_gate","scale_alias","combined","measurement")
 
 
 @dataclass
@@ -33,10 +33,11 @@ class GatedWorld:
     amplitude: np.ndarray
     innovation_sd: np.ndarray
     observation_sd: float
+    measurement_sd: np.ndarray | None = None
 
 
 def generate_gated(scenario="baseline",*,seed=0,runs=6,frames=192,tr=1.,
-                   observation_sd=.03,receiver_noise=.06):
+                   observation_sd=.03,receiver_noise=.06,heterogeneous_observation=False):
     if (scenario not in SCENARIOS or runs<3 or frames<32 or tr<=0 or tr>2
             or receiver_noise<0 or observation_sd<0):
         raise ValueError("invalid simulation settings")
@@ -109,5 +110,8 @@ def generate_gated(scenario="baseline",*,seed=0,runs=6,frames=192,tr=1.,
     phases=rng.uniform(0,2*np.pi,(runs,2))
     systemic=np.sin(2*np.pi*.035*t+phases[:,0,None])
     systemic+=.55*np.sin(2*np.pi*.075*t+phases[:,1,None])
-    y=_convolve(x,h)+_vascular(systemic,delay,amp,tr)+observation_sd*rng.standard_normal(x.shape)
-    return GatedWorld(scenario,tr,grid,route,dyn,A,C,beta,x,y,h,systemic,delay,amp,innov,observation_sd)
+    measurement_sd=np.full(N,observation_sd)
+    if heterogeneous_observation:measurement_sd*=np.array([.5,1.,2.,.75,1.5])
+    if scenario=="measurement":measurement_sd[2]*=2.5
+    y=_convolve(x,h)+_vascular(systemic,delay,amp,tr)+measurement_sd[None,:,None]*rng.standard_normal(x.shape)
+    return GatedWorld(scenario,tr,grid,route,dyn,A,C,beta,x,y,h,systemic,delay,amp,innov,observation_sd,measurement_sd)

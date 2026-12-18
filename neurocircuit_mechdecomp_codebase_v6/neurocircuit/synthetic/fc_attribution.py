@@ -22,15 +22,15 @@ class Profile:
     hrf: np.ndarray
     delay: np.ndarray
     amplitude: np.ndarray
-    observation_sd: float
+    observation_sd: float | np.ndarray
 
 
 def profile(w, fitted=None):
     if fitted is None:
-        return Profile(w.A,w.C,w.beta,w.innovation_sd,w.hrf,w.delay,w.amplitude,w.observation_sd)
+        return Profile(w.A,w.C,w.beta,w.innovation_sd,w.hrf,w.delay,w.amplitude,w.observation_sd if w.measurement_sd is None else w.measurement_sd)
     return Profile(fitted["A_hat"],fitted["C_hat"],float(fitted["betas_hat"][0]),
         fitted["innovation_sd_hat"],fitted["hrf_supplied"],fitted["delay_supplied"],
-        fitted["amplitude_supplied"],w.observation_sd)
+        fitted["amplitude_supplied"],fitted.get("observation_sd_hat",w.observation_sd))
 
 
 def coalitions(a,b):
@@ -115,7 +115,7 @@ def counterfactual_values(profiles,*,tr=1.,seed=0,runs=8,frames=768,edge=(0,2)):
     sys=np.sin(2*np.pi*.035*t+phases[:,0,None])+.55*np.sin(2*np.pi*.075*t+phases[:,1,None])
     noise=rng.standard_normal((runs,n,frames))
     y=np.stack([_convolve(z,p.hrf)+_vascular(sys,p.delay,p.amplitude,tr)
-                +p.observation_sd*noise for z,p in zip(x,profiles)])
+                +np.asarray(p.observation_sd).reshape(1,-1,1)*noise for z,p in zip(x,profiles)])
     return fc(y,edge=edge,burn=profiles[0].hrf.shape[-1]-1)
 
 

@@ -16,6 +16,7 @@ from neurocircuit.data.public import load_run, subject_split, contiguous_window
 from neurocircuit.inference.alternating import infer_latent_and_drive_alternating
 from neurocircuit.inference.coupled_map import infer_latent_states_coupled
 from neurocircuit.inference.regularized_hrf import infer_ridge, infer_joint_cg
+from neurocircuit.inference.noise_calibration import calibrate_spectra,bounded_variances,posterior_moments
 from neurocircuit.models.model import NeurocircuitMechDecomp
 from neurocircuit.training.losses import latent_dynamics_loss
 from neurocircuit.utils.seed import seed_all
@@ -149,13 +150,13 @@ def project_baseline_radius_(model,route,dyn,tr,limit):
 def fit(paths,out,*,arch,mode="neural",steps=120,seed=0,split_seed=0,lr=1e-4,
         map_steps=50,refresh_visits=3,dynamics_weight=.02,estimator="alternating",
         forecast=True,gate_l1=0.,gate_lr=None,max_baseline_radius=None,radius_refresh=10, regularization=.1):
-    if (arch not in ARCHS or mode not in ("bold","neural") or estimator not in ("alternating","coupled","ridge","joint_cg")
+    if (arch not in ARCHS or mode not in ("bold","neural") or estimator not in ("alternating","coupled","ridge","joint_cg","joint_calibrated","joint_calibrated_em","joint_spectral")
         or min(steps,map_steps,refresh_visits)<1 or lr<=0 or dynamics_weight<0 or gate_l1<0
         or (gate_lr is not None and (gate_lr<=0 or arch!="gated"))
         or radius_refresh<1 or (max_baseline_radius is not None and
             (not 0<max_baseline_radius<1 or arch not in ("persistent","gated")))):
         raise ValueError("Invalid configuration")
-    if estimator in ("coupled","joint_cg") and arch not in ("persistent","gated"):
+    if estimator in ("coupled","joint_cg","joint_calibrated","joint_calibrated_em","joint_spectral") and arch not in ("persistent","gated"):
         raise ValueError("Coupled inference is restricted to persistent architectures here")
     rois=rois150(); ids=[r.roi_id for r in rois]
     paths=list(map(Path,paths))
@@ -188,7 +189,19 @@ def fit(paths,out,*,arch,mode="neural",steps=120,seed=0,split_seed=0,lr=1e-4,
     ar=numerator/denominator.clamp_min(1e-8)
     independent_cache={}
     solver_history=[]
-    def infer(i,z=None):
+    calibrated=estimator in ("joint_calibrated","joint_calibrated_em","joint_spectral")
+    if calibrated:
+        if mode!="neural":raise ValueError("noise calibration requires fixed-HRF neural mode")
+        if len({data[i].shape[-1] for i in train})!=1:
+            raise ValueError("spectral pilot needs matched training scan lengths")
+        cal=calibrate_spectra(_np(torch.cat([data[i] for i in train])),
+                          _np(torch.stack([hrs[i] for i in train])))
+        q0,r0=bounded_variances(torch.tensor(cal.process_var,dtype=torch.float32),
+            torch.tensor(cal.observation_var,dtype=torch.float32),torch.tensor(cal.observed_var,dtype=torch.float32))
+        noise_q,noise_r=q0.clone(),r0.clone()
+        scale=torch.tensor(cal.observed_var,dtype=torch.float32)
+    noise_history=[];noise_moments={}
+    def infer(i,z=None,*,samples=False):
         full=z is None
         if full and estimator=="ridge" and i in independent_cache:return independent_cache[i]
         z=data[i] if full else z
@@ -197,6 +210,11 @@ def fit(paths,out,*,arch,mode="neural",steps=120,seed=0,split_seed=0,lr=1e-4,
         ek=dict(**kwargs,hrf_kernel=hrs[i],dynamics_weight=dynamics_weight)
         if estimator=="ridge":
             est=infer_ridge(model,z,route,regularization=regularization,**ek)
+        elif calibrated:
+            est=infer_joint_cg(model,z,route,n_steps=2*map_steps,regularization=regularization,
+                observation_var=noise_r,process_var=noise_q,posterior_draws=2 if samples else 0,
+                antithetic=True,**ek)
+            solver_history.extend(est["history"]+est.get("posterior_history",[]))
         elif estimator=="joint_cg":
             est=infer_joint_cg(model,z,route,n_steps=2*map_steps,regularization=regularization,**ek)
             solver_history.extend(est["history"])
@@ -215,11 +233,28 @@ def fit(paths,out,*,arch,mode="neural",steps=120,seed=0,split_seed=0,lr=1e-4,
     cache={};visits={i:0 for i in train};history=[];radius_history=[]
     for step,i in enumerate(order[:steps]):
         if i not in cache or visits[i]%refresh_visits==0:
-            cache[i],_=infer(i)
+            xx,est=infer(i,samples=calibrated)
+            if calibrated:
+                cache[i]=est["posterior_samples"].flatten(0,1)
+                if estimator!="joint_spectral":
+                    noise_moments[i]=posterior_moments(model,xx,est["posterior_samples"],data[i],
+                        route,tr_seconds=tr,hrf_kernel=hrs[i],dynamics_mask=dyn,burn=max(burn,hrs[i].shape[-1]-1))
+                    if len(noise_moments)==len(train):
+                        qe,re=map(torch.stack,zip(*noise_moments.values()))
+                        qe,re=bounded_variances(qe.mean(0),re.mean(0),scale)
+                        noise_q.copy_((noise_q*qe).sqrt())
+                        if estimator=="joint_calibrated_em":noise_r.copy_((noise_r*re).sqrt())
+                        noise_history.append(dict(step=step+1,process_var=_np(noise_q).tolist(),observation_var=_np(noise_r).tolist()))
+                        noise_moments.clear()
+            else:cache[i]=xx
         visits[i]+=1
         model.train()
         optimizer.zero_grad()
-        v=loss(cache[i])
+        if calibrated:
+            _,det=loss(cache[i],True)
+            weight=1/noise_q
+            v=(det["residual"][...,burn:].square()*weight[None,:,None]).mean()/weight.mean()
+        else:v=loss(cache[i])
         if gate is not None and gate_l1:
             v=v+gate_l1*gate.beta.abs().sum()
         if not torch.isfinite(v):raise RuntimeError("Nonfinite training objective")
@@ -308,6 +343,11 @@ def fit(paths,out,*,arch,mode="neural",steps=120,seed=0,split_seed=0,lr=1e-4,
              estimator=estimator,regularization=regularization,solver_history=solver_history,gate_l1=gate_l1,gate_lr=gate_lr,forecast=forecast,baseline_companion_radius=stable,
              radius_limit=max_baseline_radius,radius_history=radius_history,
              paths=[str(p) for p in paths],splits=splits,roi_ids=ids,training_loss=history)
+    if calibrated:
+        cfg.update(noise_calibration=dict(initial_process_var=_np(q0).tolist(),initial_observation_var=_np(r0).tolist(),
+            process_var=_np(noise_q).tolist(),observation_var=_np(noise_r).tolist(),spectral_rho=cal.rho.tolist(),
+            spectral_grid_boundary=cal.at_grid_boundary.tolist(),history=noise_history,
+            spectral_objective=cal.objective.tolist()))
     (out/"config.json").write_text(json.dumps(cfg,indent=2,allow_nan=False)+"\n")
     torch.save(dict(config=cfg,model_state_dict=model.state_dict(),routing_mask=_np(route),
                     dynamics_mask=_np(dyn)),out/"model.pt")
@@ -327,7 +367,7 @@ def main():
     p.add_argument("--gate-lr",type=float,help="Optional separate learning rate for unitless gate coefficients")
     p.add_argument("--max-baseline-radius",type=float,help="Experimental periodic zero-context spectral radius projection")
     p.add_argument("--radius-refresh",type=int,default=10)
-    p.add_argument("--estimator",choices=("alternating","coupled","ridge","joint_cg"),default="alternating")
+    p.add_argument("--estimator",choices=("alternating","coupled","ridge","joint_cg","joint_calibrated","joint_calibrated_em","joint_spectral"),default="alternating")
     p.add_argument("--regularization",type=float,default=.1)
     p.add_argument("--no-forecast",action="store_true")
     p.add_argument("--threads",type=int,default=1)

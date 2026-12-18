@@ -138,7 +138,8 @@ def infer_joint_cg(model, y_observed, anat_mask, *, hrf_kernel, tr_seconds,
                    dynamics_mask=None, dynamics_weight=.02, l2_weight=1e-5,
                    regularization=.1, max_lag_seconds=6., n_steps=100,
                    n_outer_steps=2, tol=1e-5, posterior_draws=0,
-                   observation_sd=None, initial_x=None, hrf_gain=None,
+                   observation_sd=None, observation_var=None, process_var=None, antithetic=False,
+                   initial_x=None, hrf_gain=None,
                    systemic_waveform=None, vascular_delay_seconds=None,
                    vascular_amplitude=None):
     """Conditional Gaussian joint MAP/mean, optionally with posterior samples.
@@ -146,12 +147,15 @@ def infer_joint_cg(model, y_observed, anat_mask, *, hrf_kernel, tr_seconds,
     Includes persistent lag history in the normal operator, not a frozen
     additive drive. With gating, iteratively freezes the gates, so posterior
     samples are conditional on the final frozen gate, A, C and supplied HRF.
-    If observation_sd is provided, perturb-and-solve draws have covariance
-    observation_sd² * precision^{-1} for a converged linear solve.
+    Legacy scalar observation_sd scales the covariance of the penalized
+    objective. Alternatively supply positive diagonal observation_var and
+    discrete process_var in actual signal units. Then a normalized precision
+    system is solved with exact rescaling for conditional posterior draws.
+    Antithetic=True returns two symmetric draws for each random solve.
     """
     if (l2_weight<=0 or n_steps<1 or n_outer_steps<1 or
         tol<=0 or posterior_draws<0 or (posterior_draws and
-        (observation_sd is None or observation_sd<=0))):
+        (observation_var is None and (observation_sd is None or observation_sd<=0)))):
         raise ValueError("invalid CG configuration")
     p=model.transformer.persistent
     if p is None: raise ValueError("persistent routing required")
@@ -163,7 +167,25 @@ def infer_joint_cg(model, y_observed, anat_mask, *, hrf_kernel, tr_seconds,
     weight=torch.as_tensor(dynamics_weight,dtype=y.dtype,device=y.device)
     if weight.ndim not in (0,1) or (weight.ndim==1 and weight.shape!=(y.shape[1],)) or not torch.isfinite(weight).all() or (weight<0).any():
         raise ValueError("dynamics_weight must be nonnegative scalar or per-region vector")
-    lam=weight.expand(y.shape[1])[None,:,None]*T/(T-1)  # match mean objective
+    if (observation_var is None)!=(process_var is None):
+        raise ValueError("provide both observation_var and process_var")
+    # Legacy objective uses mean losses; calibrated objective is the
+    # Gaussian likelihood with absolute per-sample noise variances.
+    if observation_var is None:
+        lam=weight.expand(y.shape[1])[None,:,None]*T/(T-1)
+        obs_weight=torch.ones_like(lam)
+        sample_scale=observation_sd
+    else:
+        R,Q=(torch.as_tensor(v,dtype=y.dtype,device=y.device) for v in (observation_var,process_var))
+        if any(v.shape!=(y.shape[1],) or not torch.isfinite(v).all() or (v<=0).any() for v in (R,Q)):
+            raise ValueError("noise variances must be positive finite [R]")
+        if observation_sd is not None:raise ValueError("do not mix legacy and calibrated noise")
+        # Multiply the entire likelihood precision by a common scalar
+        # for numerical conditioning. Posterior covariance is rescaled.
+        scale=R.median()
+        obs_weight=(scale/R)[None,:,None]
+        lam=(scale/Q)[None,:,None]
+        sample_scale=scale.sqrt()
     ad,bd=model.dynamics_matrices(tr_seconds=tr_seconds,
         dynamics_mask=anat_mask if dynamics_mask is None else dynamics_mask)
     grid=torch.arange(int(math.floor(max_lag_seconds/tr_seconds+1e-9))+1,
@@ -173,16 +195,16 @@ def infer_joint_cg(model, y_observed, anat_mask, *, hrf_kernel, tr_seconds,
        if initial_x is None and p.modulation is not None else
        (torch.zeros_like(y) if initial_x is None else initial_x.clone()))
     if x.shape!=y.shape: raise ValueError("initial_x must match y")
-    rhs=_hrf_adjoint(yc,h)
+    rhs=_hrf_adjoint(obs_weight*yc,h)
     # diagonal of H^T H; approximate dynamics diagonal for preconditioning
-    diag=_hrf_adjoint(torch.ones_like(y),h.square())+lam+(ad.square().T@lam)+l2_weight
+    diag=_hrf_adjoint(obs_weight*torch.ones_like(y),h.square())+lam+(ad.square().T@lam)+l2_weight
     history=[]
     for _ in range(n_outer_steps if p.modulation is not None else 1):
         e=p.modulation.edges if p.modulation is not None else None
         g=p.modulation(x,anat_mask) if e is not None else None
         forward,adjoint=_operators(ad,bd,c,T,e,g)
         def normal(z):
-            return _hrf_adjoint(causal_hrf_convolution(z,h),h)+adjoint(lam*forward(z))+l2_weight*z
+            return _hrf_adjoint(obs_weight*causal_hrf_convolution(z,h),h)+adjoint(lam*forward(z))+l2_weight*z
         x,info=_cg(normal,rhs,x,diag,n_steps,tol)
         history.append(info)
     ret=dict(x_hat=x, observation=model.observe_latent(x,y_observed=y,**kw),history=history)
@@ -190,10 +212,12 @@ def infer_joint_cg(model, y_observed, anat_mask, *, hrf_kernel, tr_seconds,
         samples=[]; convergence=[]
         for _ in range(posterior_draws):
             # RHS perturbation has covariance sigma² * normal.
-            noise=(_hrf_adjoint(torch.randn_like(y),h)
+            noise=(_hrf_adjoint(obs_weight.sqrt()*torch.randn_like(y),h)
                    +adjoint(lam.sqrt()*torch.randn_like(y[...,:-1]))
                    +math.sqrt(l2_weight)*torch.randn_like(y))
             z,info=_cg(normal,noise,torch.zeros_like(y),diag,n_steps,tol)
-            samples.append(x+observation_sd*z);convergence.append(info)
+            samples.append(x+sample_scale*z)
+            if antithetic:samples.append(x-sample_scale*z)
+            convergence.append(info)
         ret.update(posterior_samples=torch.stack(samples),posterior_history=convergence)
     return ret

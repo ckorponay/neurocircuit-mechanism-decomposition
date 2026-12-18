@@ -18,6 +18,8 @@ import torch
 from neurocircuit.inference.alternating import infer_latent_and_drive_alternating
 from neurocircuit.inference.coupled_map import infer_latent_states_coupled
 from neurocircuit.inference.regularized_hrf import infer_ridge, infer_joint_cg
+from neurocircuit.inference.noise_calibration import calibrate_spectra,bounded_variances,posterior_moments
+from neurocircuit.models.observation_model import delayed_systemic_component
 from neurocircuit.models.model import NeurocircuitMechDecomp
 from neurocircuit.synthetic.gated_world import N, SCENARIOS, TRIPLET, generate_gated
 from neurocircuit.training.losses import latent_dynamics_loss
@@ -52,7 +54,7 @@ def fit_condition(w, *, seed=0, architecture="gated", mode="known",
                   estimator="coupled", steps=300, refresh=20, map_steps=100,
                   lr=.005, dynamics_weight=.02, n_train=4, triplet_set="nominated", regularization=.1):
     if (architecture not in ("gated","static") or mode not in ("oracle","known","misspecified","regional_misspecified")
-            or estimator not in ("coupled","alternating","ridge","joint_cg","joint_posterior","joint_adaptive") or min(steps,refresh,map_steps)<1
+            or estimator not in ("coupled","alternating","ridge","joint_cg","joint_posterior","joint_adaptive","joint_calibrated","joint_calibrated_em","joint_calibrated_warm","joint_spectral") or min(steps,refresh,map_steps)<1
             or not 1<=n_train<len(w.x) or lr<=0 or dynamics_weight<0
             or triplet_set not in ("nominated","competing")):
         raise ValueError("invalid benchmark configuration")
@@ -87,9 +89,21 @@ def fit_condition(w, *, seed=0, architecture="gated", mode="known",
     # Known observation noise is privileged in this synthetic diagnostic.
     adaptive=estimator=="joint_adaptive" and mode!="oracle"
     if adaptive and w.observation_sd<=0:raise ValueError("adaptive mode requires positive known observation noise")
-    process_var=torch.full((N,),w.observation_sd**2/max(dynamics_weight,1e-5))
+    process_var=torch.full((N,),w.observation_sd**2/max(dynamics_weight,1e-5)) if adaptive else None
     noise_weight=lambda: (w.observation_sd**2/process_var).clamp(1e-4,10.)
-    def infer(sel,*,samples=False):
+    calibrated=estimator in ("joint_calibrated","joint_calibrated_em","joint_calibrated_warm","joint_spectral") and mode!="oracle"
+    if calibrated:
+        clean=y[:n_train]-delayed_systemic_component(ts[:n_train],td,ta,w.tr)
+        cal=calibrate_spectra(_np(clean),h)
+        q0,r0=bounded_variances(f(cal.process_var),f(cal.observation_var),f(cal.observed_var))
+        process_var=q0.clone()
+        observation_var=r0.clone()
+        noise_scale=f(cal.observed_var)
+    noise_history=[]
+    last_est=None
+    warming=False
+    def infer(sel,*,samples=False,draw_count=None):
+        nonlocal last_est
         if mode=="oracle":
             return truth[sel].detach()
         key=(sel.start,sel.stop)
@@ -100,9 +114,17 @@ def fit_condition(w, *, seed=0, architecture="gated", mode="known",
                     dynamics_mask=dm,dynamics_weight=noise_weight() if adaptive else dynamics_weight,max_lag_seconds=6.)
         if estimator=="ridge":
             est=infer_ridge(model,y[sel],rt,regularization=regularization,**kwargs)
+        elif calibrated and warming:
+            est=infer_joint_cg(model,y[sel],rt,n_steps=2*map_steps,regularization=regularization,**kwargs)
+            solver_history.extend(est["history"])
+        elif calibrated:
+            est=infer_joint_cg(model,y[sel],rt,n_steps=2*map_steps,regularization=regularization,
+                posterior_draws=(draw_count if draw_count is not None else 2) if samples else 0,
+                antithetic=True,observation_var=observation_var,process_var=process_var,**kwargs)
+            solver_history.extend(est["history"]+est.get("posterior_history",[]))
         elif estimator in ("joint_cg","joint_posterior","joint_adaptive"):
             est=infer_joint_cg(model,y[sel],rt,n_steps=2*map_steps,regularization=regularization,
-                posterior_draws=2 if samples and estimator in ("joint_posterior","joint_adaptive") else 0,
+                posterior_draws=2 if samples and estimator in ("joint_posterior","joint_adaptive","joint_calibrated","joint_calibrated_em","joint_calibrated_warm","joint_spectral") else 0,
                 observation_sd=w.observation_sd,**kwargs)
             solver_history.extend(est["history"]+est.get("posterior_history",[]))
         elif estimator=="coupled":
@@ -110,6 +132,7 @@ def fit_condition(w, *, seed=0, architecture="gated", mode="known",
         else:
             est=infer_latent_and_drive_alternating(model,y[sel],rt,n_outer_steps=2,
                          map_steps_first=map_steps,map_steps_refine=map_steps,**kwargs)
+        last_est=est
         if samples and "posterior_samples" in est:
             return est["posterior_samples"].flatten(0,1).detach()
         x=est["x_hat"].detach()
@@ -122,7 +145,9 @@ def fit_condition(w, *, seed=0, architecture="gated", mode="known",
     train,test=slice(0,n_train),slice(n_train,None)
     opt=torch.optim.Adam(model.parameters(),lr=lr)
     losses=[]
+    warm_steps=(int(.4*steps)//refresh)*refresh if estimator=="joint_calibrated_warm" else 0
     for step in range(steps):
+        warming=step<warm_steps
         if step%refresh==0:
             xfit=infer(train,samples=True)
             if adaptive:
@@ -131,12 +156,22 @@ def fit_condition(w, *, seed=0, architecture="gated", mode="known",
                         dynamics_mask=dm,burn_in=burn,return_details=True)
                     v=dd["residual"][...,burn:].square().mean((0,2)).clamp(1e-4,4.)
                     process_var.copy_((process_var*v).sqrt())
+            if calibrated and not warming and estimator!="joint_spectral":
+                with torch.no_grad():
+                    q,r=posterior_moments(model,last_est["x_hat"],last_est["posterior_samples"],
+                        y[train],rt,tr_seconds=w.tr,hrf_kernel=th,dynamics_mask=dm,burn=burn,
+                        systemic_waveform=ts[train],vascular_delay_seconds=td,vascular_amplitude=ta)
+                    q,r=bounded_variances(q,r,noise_scale)
+                    process_var.copy_((process_var*q).sqrt())
+                    if estimator=="joint_calibrated_em":
+                        observation_var.copy_((observation_var*r).sqrt())
+                    noise_history.append(torch.stack((process_var,observation_var)).clone())
         model.train()
         opt.zero_grad()
-        if adaptive:
+        if adaptive or (calibrated and not warming):
             _,dd=latent_dynamics_loss(model,xfit,rt,tr_seconds=w.tr,
                         dynamics_mask=dm,burn_in=burn,return_details=True)
-            weight=noise_weight()
+            weight=(1/process_var) if calibrated else noise_weight()
             loss=(dd["residual"][...,burn:].square()*weight[None,:,None]).mean()/weight.mean()
         else:
             loss=latent_dynamics_loss(model,xfit,rt,tr_seconds=w.tr,
@@ -149,7 +184,18 @@ def fit_condition(w, *, seed=0, architecture="gated", mode="known",
         model.project_routing_()
         if step==0 or (step+1)%refresh==0 or step==steps-1:
             losses.append(float(loss.detach()))
-    xhat=infer(test)
+    warming=False
+    if calibrated:
+        # Conditional predictive-state uncertainty on held-out synthetic runs.
+        infer(test,samples=True,draw_count=12)
+        xhat=last_est["x_hat"]
+        posterior_sd=last_est["posterior_samples"].std(0,unbiased=False)
+        stop=w.x.shape[-1]-burn if w.x.shape[-1]-2*burn>=16 else w.x.shape[-1]
+        posterior_coverage=float(((truth[test]-xhat).abs()<=1.645*posterior_sd)[...,burn:stop].float().mean())
+        posterior_sd_mean=float(posterior_sd[...,burn:stop].mean())
+    else:
+        xhat=infer(test)
+        posterior_coverage=None;posterior_sd_mean=None
     xtrain=infer(train,samples=True)
     model.eval()
     with torch.no_grad():
@@ -172,7 +218,11 @@ def fit_condition(w, *, seed=0, architecture="gated", mode="known",
                      dynamics_mask=dm,burn_in=burn,return_details=True)
         _,train_detail=latent_dynamics_loss(model,xtrain,rt,tr_seconds=w.tr,
                      dynamics_mask=dm,burn_in=burn,return_details=True)
-        innovation_sd_hat=_np(train_detail["residual"][...,burn:].square().mean((0,2)).sqrt())/np.sqrt(w.tr)
+        innovation_sd_hat=(_np(process_var.sqrt()) if calibrated else
+            _np(train_detail["residual"][...,burn:].square().mean((0,2)).sqrt()))/np.sqrt(w.tr)
+        true_r=np.full(N,w.observation_sd) if w.measurement_sd is None else w.measurement_sd
+        observation_sd_hat=(_np(observation_var.sqrt()) if calibrated else
+                            (true_r if mode=="oracle" else np.full(N,w.observation_sd)))
         _,inferred=latent_dynamics_loss(model,xhat,rt,tr_seconds=w.tr,
                      dynamics_mask=dm,burn_in=burn,return_details=True)
     xt,xh=w.x[test],_np(xhat)
@@ -184,6 +234,9 @@ def fit_condition(w, *, seed=0, architecture="gated", mode="known",
     row=dict(seed=seed,scenario=w.scenario,architecture=architecture,mode=mode,
              estimator=estimator if mode!="oracle" else "oracle",triplet_set=triplet_set,steps=steps,tr=w.tr,
              observation_sd=w.observation_sd,train_runs=n_train,test_runs=len(xt),burn=burn,
+             process_sd_rmse=_rmse(innovation_sd_hat,w.innovation_sd),
+             observation_sd_rmse=_rmse(observation_sd_hat,true_r),
+             posterior_conditional_90_coverage=posterior_coverage,posterior_sd_mean=posterior_sd_mean,
              final_loss=losses[-1],
              true_history_target_mse=float(detail["residual"][:,2,burn:].square().mean()),
              inferred_target_mse=float(inferred["residual"][:,2,burn:].square().mean()),
@@ -222,6 +275,10 @@ def fit_condition(w, *, seed=0, architecture="gated", mode="known",
         delay_true=w.delay,delay_supplied=delay,amplitude_true=w.amplitude,amplitude_supplied=amp,
         loss_history=np.array(losses),triplets=np.array(triplets),betas_hat=betas,
         innovation_sd_hat=innovation_sd_hat,innovation_sd_true=w.innovation_sd,
+        observation_sd_hat=observation_sd_hat,observation_sd_true=true_r,
+        noise_history=np.array([_np(v) for v in noise_history]),
+        initial_process_var=_np(q0) if calibrated else np.full(N,np.nan),
+        initial_observation_var=_np(r0) if calibrated else np.full(N,np.nan),
         solver_relative_residual=np.array([v["relative_residual"] for v in solver_history]))
     return row,arrays
 
@@ -272,7 +329,7 @@ def main():
     p.add_argument("--scenarios",nargs="+",choices=SCENARIOS,default=["baseline","gating","source","modulator","pathway","receiver","lag","additive","recurrent","vascular","no_gate","null","scale_alias"])
     p.add_argument("--architectures",nargs="+",choices=("gated","static"),default=["gated"])
     p.add_argument("--modes",nargs="+",choices=("oracle","known","misspecified","regional_misspecified"),default=["known"])
-    p.add_argument("--estimators",nargs="+",choices=("coupled","alternating","ridge","joint_cg","joint_posterior","joint_adaptive"),default=["coupled","alternating"])
+    p.add_argument("--estimators",nargs="+",choices=("coupled","alternating","ridge","joint_cg","joint_posterior","joint_adaptive","joint_calibrated","joint_calibrated_em","joint_calibrated_warm","joint_spectral"),default=["coupled","alternating"])
     p.add_argument("--regularization",type=float,default=.1)
     p.add_argument("--triplet-set",choices=("nominated","competing"),default="nominated")
     p.add_argument("--threads",type=int,default=1)

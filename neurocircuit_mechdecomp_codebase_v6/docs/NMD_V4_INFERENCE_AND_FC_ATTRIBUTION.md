@@ -251,3 +251,8 @@ and [synthetic_fc_attribution.csv](results/nmd_v4_inference/synthetic_fc_attribu
    That is the appropriate next step for UKB RAP / HCP-PDC / CAN-BIND1;
    do not yet interpret empirical subject differences as validated causal
    contributions from QB, receiver, pairing, wind or vascular mechanisms.
+
+Follow-up: [Regional noise calibration and HRF reliability](NMD_V4_REGIONAL_NOISE_AND_HRF_UNCERTAINTY.md)
+estimates diagonal observation/process variances from training BOLD, tests
+unknown heterogeneous noise in independent synthetic subjects, and evaluates
+rsHRF split-half disagreement plus conditional sensitivity on the same empirical pilot.
