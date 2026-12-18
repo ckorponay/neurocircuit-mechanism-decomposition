@@ -1,5 +1,7 @@
 # HCP-YA repeat-acquisition feasibility pilot (experimental V4)
 
+For the separate legacy smoothed non-FIX RIPTiDe pilot, see [TomMethod feasibility](HCPYA_TOMMETHOD_PILOT.md).
+
 This is an HCP-YA volumetric workflow, using the fixed 164-node CBGTC atlas,
 core routing/dynamics masks, and the existing persistent kernel model.
 It does not rerun voxelwise RAPIDTIDE or learn a new atlas. It compares

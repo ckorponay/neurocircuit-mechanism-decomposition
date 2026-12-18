@@ -21,6 +21,7 @@ from neurocircuit.scripts.benchmark_empirical import (
     atlas_spec,fit,load_records,make_model,_norm,_np,_write_csv,_mse,
     project_baseline_radius_,baseline_companion_radius)
 from neurocircuit.scripts.hcpya_manifest import read_manifest
+from neurocircuit.scripts.hcpya_tom_manifest import SOURCE as TOM_SOURCE
 from neurocircuit.training.losses import latent_dynamics_loss
 
 
@@ -32,10 +33,16 @@ def manifest_paths(manifest,prepared):
         raise ValueError(f"{len(missing)} missing runs; do not silently shrink cohort. Example: {missing[0]}")
     for row,p in zip(rows,paths):
         rec=load_run(p)
+        tom=row["cleaned_source"]==TOM_SOURCE
+        expected=int(row["span_frames"]) if tom else 1180
+        if tom and (not rec.metadata.get("motion_censoring") or
+                    rec.metadata.get("window_start")!=int(row["span_start"]) or
+                    rec.metadata.get("window_stop")!=int(row["span_stop"])):
+            raise ValueError(f"Legacy scan censor-window mismatch: {p}")
         if (rec.subject_id!=row["subject_id"] or rec.run_id!=row["run_id"] or
             rec.visit_id!=row["session"] or rec.dataset!="HCP-YA" or
             rec.metadata.get("cleaned_source")!=row["cleaned_source"] or
-            rec.timeseries.shape!=(164,1180) or not np.isclose(rec.tr_seconds,.72)):
+            rec.timeseries.shape!=(164,expected) or not np.isclose(rec.tr_seconds,.72)):
             raise ValueError(f"Manifest record mismatch: {p}")
     hashes={load_run(p).metadata.get("atlas_sha256") for p in paths}
     if len(hashes)!=1 or None in hashes:

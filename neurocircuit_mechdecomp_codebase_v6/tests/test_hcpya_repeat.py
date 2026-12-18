@@ -61,3 +61,75 @@ def test_repeat_metric_and_atlas():
     assert len(rois)==164 and route.shape==dyn.shape==(164,164)
     model=make_model("persistent",0,164)
     assert model.transformer.persistent.coefficients.shape[:2]==(164,164)
+
+
+def test_tom_manifest_censor_windows(tmp_path):
+    from neurocircuit.scripts.hcpya_tom_manifest import inventory, read_censor, longest_span
+    root,afni=tmp_path/"clean",tmp_path/"afni"
+    sid="999998"
+    for run in RUNS:
+        short=run.removeprefix("rfMRI_")
+        dst=root/short;dst.mkdir(parents=True)
+        (dst/f"rapidtide_{sid}_{short}_desc-lfofilterCleaned_bold.nii.gz").touch()
+        src=afni/short;src.mkdir(parents=True)
+        valid=np.ones(1200,int);valid[480:500]=0
+        np.savetxt(src/f"motion_{sid}_censor.1D",valid,fmt="%d")
+    rows=inventory(root,afni,400)
+    assert len(rows)==4 and all(r["status"]=="eligible" for r in rows)
+    assert all((r["span_start"],r["span_stop"],r["span_frames"])==(500,1200,700) for r in rows)
+    assert longest_span([1,0,1,0,1],trim=0)==(0,1)
+    bad=Path(rows[0]["censor"])
+    bad.write_text("1 2 0\n")
+    with pytest.raises(ValueError): read_censor(bad)
+    assert sum(r["status"]=="invalid_censor" for r in inventory(root,afni))==1
+    bad.unlink()
+    assert sum(r["status"]=="missing_censor" for r in inventory(root,afni))==1
+
+
+def test_tom_extract_contiguous_window_without_precompanion(tmp_path):
+    a=np.zeros((3,3,3),np.int16);a[0]=1;a[1]=2
+    aff=np.diag([2.,2.,2.,1.])
+    ap=tmp_path/"atlas.nii.gz";nib.save(nib.Nifti1Image(a,aff),ap)
+    x=np.random.default_rng(3).normal(size=(3,3,3,60)).astype(np.float32)
+    x[...,25:30]=0  # rejected interval, not included during extraction
+    img=nib.Nifti1Image(x,aff);img.header.set_zooms((2,2,2,.72));img.header.set_xyzt_units("mm","sec")
+    f=tmp_path/"clean.nii.gz";nib.save(img,f)
+    xp,yp,qc,_=extract_pair(None,f,ap,[1,2],expected_frames=60,trim=30,stop=52)
+    assert xp.shape==yp.shape==(2,22)
+    assert np.allclose(yp[0],x[0,...,30:52].reshape(-1,22).mean(0),atol=1e-7)
+    assert np.array_equal(xp,yp)
+
+
+def test_tom_prepare_manifest_and_window_validation(tmp_path,monkeypatch):
+    import neurocircuit.scripts.prepare_hcpya as prep
+    from neurocircuit.atlas.cbgtc_v1 import canonical_roi_ids
+    from neurocircuit.data.public import load_run
+    from neurocircuit.scripts.hcpya_tom_manifest import SOURCE
+    from neurocircuit.scripts.benchmark_hcpya_repeat import manifest_paths
+    a=np.zeros(600,np.int16)
+    a[:164*3]=np.repeat(np.arange(1,165),3)
+    a=a.reshape(10,10,6)
+    aff=np.diag([2.,2.,2.,1.])
+    ap=tmp_path/"atlas.nii.gz";nib.save(nib.Nifti1Image(a,aff),ap)
+    x=np.random.default_rng(3).normal(size=(*a.shape,1200)).astype(np.float32)
+    img=nib.Nifti1Image(x,aff);img.header.set_zooms((2,2,2,.72));img.header.set_xyzt_units("mm","sec")
+    f=tmp_path/"clean.nii.gz";nib.save(img,f)
+    censor=tmp_path/"censor.1D"
+    valid=np.ones(1200,int);valid[500:510]=0
+    np.savetxt(censor,valid,fmt="%d")
+    def fake_hrf(rec,out,**kwargs):
+        out.mkdir(parents=True);p=out/"hrf.npz"
+        np.savez_compressed(p,event_number=np.ones(164)*5)
+        assert rec.timeseries.shape==(164,690)
+        return p
+    monkeypatch.setattr(prep,"estimate_rshrf",fake_hrf)
+    rows=[dict(subject_id="999998",run_id=r,session=r.split("_")[1],cleaned_source=SOURCE,
+               cleaned=str(f),pre_rapidtide="",censor=str(censor),span_start=510,span_stop=1200,
+               span_frames=690,minimum_span_frames=400) for r in RUNS]
+    for r in rows:prep.prepare(r,ap,tmp_path/"prepared")
+    manifest=tmp_path/"manifest.tsv";write_tsv(manifest,rows)
+    paths=manifest_paths(manifest,tmp_path/"prepared")
+    rec=load_run(paths[0])
+    assert rec.roi_ids==canonical_roi_ids() and rec.metadata["window_start"]==510
+    assert rec.metadata["motion_censoring"] and not rec.metadata["paired_pre_rapidtide"]
+    assert rec.timeseries.shape==(164,690)
