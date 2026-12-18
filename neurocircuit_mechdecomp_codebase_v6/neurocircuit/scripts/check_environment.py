@@ -89,7 +89,7 @@ def check_atlas(root: Path) -> None:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--profile", choices=["full", "model-only"], default="full")
+    ap.add_argument("--profile", choices=["full", "precleaned", "model-only"], default="full")
     ap.add_argument("--atlas-only", action="store_true")
     ap.add_argument("--atlas-dir", type=Path, default=Path("atlases/cbgtc_v1"))
     args = ap.parse_args()
@@ -97,10 +97,11 @@ def main() -> int:
         check_atlas(args.atlas_dir)
         return 0
     check_model()
-    if args.profile == "full":
+    if args.profile in ("full", "precleaned"):
         import nibabel
         print(f"nibabel {nibabel.__version__}")
-        for name in EXPECTED_HEMO:
+        tools = EXPECTED_HEMO if args.profile == "full" else ("rshrf",)
+        for name in tools:
             _check_cli(name)
     print(f"Environment check ({args.profile}): OK")
     return 0

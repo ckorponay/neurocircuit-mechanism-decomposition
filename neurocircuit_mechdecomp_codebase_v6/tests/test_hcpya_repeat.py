@@ -1,8 +1,8 @@
 import csv
 from pathlib import Path
 import numpy as np
-import nibabel as nib
 import pytest
+nib = pytest.importorskip('nibabel')
 from neurocircuit.scripts.hcpya_manifest import inventory,complete,write_tsv,read_manifest,RUNS
 from neurocircuit.scripts.prepare_hcpya import extract_pair
 from neurocircuit.scripts.benchmark_hcpya_repeat import fingerprints,icc_absolute
@@ -163,3 +163,13 @@ def test_tom_root_level_rest1_lr_fallback(tmp_path):
     found=inventory(root,afni)[0]
     assert found["censor"]==str(nested)
     assert found["span_start"]==101
+
+
+def test_precleaned_environment_does_not_check_rapidtide(monkeypatch):
+    import sys
+    import neurocircuit.scripts.check_environment as env
+    seen=[]
+    monkeypatch.setattr(env,"check_model",lambda:None)
+    monkeypatch.setattr(env,"_check_cli",lambda name:seen.append(name))
+    monkeypatch.setattr(sys,"argv",["check_environment","--profile","precleaned"])
+    assert env.main()==0 and seen==["rshrf"]

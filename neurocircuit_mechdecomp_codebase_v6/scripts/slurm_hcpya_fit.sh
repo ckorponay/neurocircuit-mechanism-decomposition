@@ -12,12 +12,17 @@ MODE="${4:?bold or neural}"
 PREPARED="${9:-$PROJECT/prepared}"
 CODE="$PROJECT/repository/neurocircuit_mechdecomp_codebase_v6"
 cd "$CODE"
+PYTHON="$PROJECT/.venv/bin/python"
+if [[ ! -x "$PYTHON" ]]; then
+  echo "NMD project environment missing. Run scripts/setup_nmd.sh --precleaned --venv $PROJECT/.venv first." >&2
+  exit 2
+fi
 export PATH="$PROJECT/.venv/bin:$PATH"
 export OMP_NUM_THREADS="${SLURM_CPUS_PER_TASK:-4}" OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS="${SLURM_CPUS_PER_TASK:-4}"
 export PYTHONDONTWRITEBYTECODE=1
 mkdir -p "$RESULT"
-python -m neurocircuit.scripts.benchmark_hcpya_repeat group --manifest "$MANIFEST" \
+"$PYTHON" -m neurocircuit.scripts.benchmark_hcpya_repeat group --manifest "$MANIFEST" \
   --prepared "$PREPARED" --out-dir "$RESULT/group" --mode "$MODE" \
   --steps "${5:-180}" --map-steps "${7:-100}" --max-frames "${8:-400}" --threads "${SLURM_CPUS_PER_TASK:-4}"
-python -m neurocircuit.scripts.benchmark_hcpya_repeat repeat --checkpoint "$RESULT/group/model.pt" \
+"$PYTHON" -m neurocircuit.scripts.benchmark_hcpya_repeat repeat --checkpoint "$RESULT/group/model.pt" \
   --out-dir "$RESULT/repeat" --steps "${6:-80}" --map-steps "${7:-100}" --threads "${SLURM_CPUS_PER_TASK:-4}"

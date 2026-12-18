@@ -45,6 +45,26 @@ PyTorch installations are retained. `--torch-backend default` uses the configure
 package index rather than preinstalling the Linux CPU wheel. NumPy 1.26 is
 retained for compatibility with existing Intel Mac PyTorch wheels.
 
+## Headless preparation from already RAPIDTIDE-cleaned volumes
+
+```bash
+bash scripts/setup_nmd.sh --precleaned --venv /path/to/nmd-env
+source /path/to/nmd-env/bin/activate
+```
+
+Use this profile on an HPC cluster when voxelwise RAPIDTIDE denoising
+has already been performed. It installs model/tests, nibabel, rsHRF
+1.7.0, and builds and validates the 164-region HCP atlas. It deliberately
+does not install RAPIDTIDE (and therefore does not require its Qt GUI
+dependencies); it also does not modify a separate existing RAPIDTIDE
+environment. It checks rsHRF's CLI and the actual model imports.
+
+This profile can be used with `--skip-atlas` for sites that stage the
+verified atlas separately. A standalone installation via
+`python -m pip install -r requirements-precleaned.txt` is also supported.
+The headless preprocessing profile is not sufficient for workflows that
+must execute RAPIDTIDE or retroregress in this environment.
+
 ## Public-data student workflow
 
 Add `--public-data` to either profile to install the Hugging Face client,

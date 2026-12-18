@@ -5,8 +5,9 @@ cd "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 usage() {
     cat <<'HELP'
-Usage: bash scripts/setup_nmd.sh [--full | --model-only] [options]
+Usage: bash scripts/setup_nmd.sh [--full | --precleaned | --model-only] [options]
   --full             Install model, RAPIDTIDE, rsHRF; build the HCP atlas (default).
+  --precleaned       Install model, nibabel, rsHRF and HCP atlas; skip RAPIDTIDE/Qt.
   --model-only       Install model and tests; no preprocessing packages or atlas download.
   --python PATH      Python interpreter for a new venv (default: python3.11, then python3).
   --venv PATH        Venv location (default: .venv in the codebase directory).
@@ -33,6 +34,7 @@ torch_backend=auto
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --full) profile=full ;;
+        --precleaned) profile=precleaned ;;
         --model-only) profile=model-only ;;
         --skip-atlas) skip_atlas=1 ;;
         --public-data) public_data=1 ;;
@@ -103,7 +105,10 @@ if [[ "$torch_backend" == cpu ]]; then
     fi
 fi
 req=requirements.txt
-if [[ "$profile" == full ]]; then req=requirements-hemodynamics.txt; fi
+case "$profile" in
+    full) req=requirements-hemodynamics.txt ;;
+    precleaned) req=requirements-precleaned.txt ;;
+esac
 "$python_path" -m pip install -r "$req"
 if [[ "$public_data" == 1 ]]; then
     "$python_path" -m pip install -r requirements-public.txt

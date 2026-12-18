@@ -1,0 +1,4 @@
+# Headless HCP preparation from existing vascular-cleaned volumes.
+-r requirements.txt
+nibabel>=5.2,<6
+rshrf==1.7.0

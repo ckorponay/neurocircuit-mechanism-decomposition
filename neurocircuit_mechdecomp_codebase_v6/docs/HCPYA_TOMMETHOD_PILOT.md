@@ -44,8 +44,14 @@ If unexpected censor paths/lengths occur, resolve provenance before fitting.
 
 ## 2. Preparation
 
-Build the existing 164-region atlas and environment as in the main
-HCP-YA guide. Use separate output directories to avoid conflating FIX and
+Build the existing 164-region atlas and private environment with the
+headless precleaned profile (no RAPIDTIDE/Qt reinstall):
+
+```bash
+bash scripts/setup_nmd.sh --precleaned --venv "$PROJECT/.venv"
+```
+
+Proceed only after setup and atlas checks succeed. Use separate output directories to avoid conflating FIX and
 TomMethod preprocessing. Start with four subjects (16 runs):
 
 ```bash

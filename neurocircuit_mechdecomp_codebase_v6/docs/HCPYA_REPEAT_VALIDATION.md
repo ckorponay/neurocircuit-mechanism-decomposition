@@ -52,12 +52,11 @@ For a checkout at `$PROJECT/repository` and Python 3.11 available as
 `$BASE_PY` (absolute path):
 
 ```bash
-bash scripts/setup_nmd.sh --full --python "$BASE_PY" --venv "$PROJECT/.venv"
+bash scripts/setup_nmd.sh --precleaned --python "$BASE_PY" --venv "$PROJECT/.venv"
 mkdir -p "$PROJECT/logs"
 ```
 
-Run install/atlas build where cluster policy permits. Package setup includes
-RAPIDTIDE but the preparation job only uses rsHRF and existing cleaned images.
+Run install/atlas build where cluster policy permits. The headless profile installs rsHRF and the atlas, not RAPIDTIDE; these inputs are already denoised.
 If external downloads are blocked, use an approved transfer of the verified
 atlas or resolve package access before proceeding.
 
