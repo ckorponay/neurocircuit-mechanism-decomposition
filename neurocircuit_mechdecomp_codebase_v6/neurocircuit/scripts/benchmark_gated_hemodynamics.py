@@ -17,6 +17,7 @@ import torch
 
 from neurocircuit.inference.alternating import infer_latent_and_drive_alternating
 from neurocircuit.inference.coupled_map import infer_latent_states_coupled
+from neurocircuit.inference.regularized_hrf import infer_ridge, infer_joint_cg
 from neurocircuit.models.model import NeurocircuitMechDecomp
 from neurocircuit.synthetic.gated_world import N, SCENARIOS, TRIPLET, generate_gated
 from neurocircuit.training.losses import latent_dynamics_loss
@@ -49,9 +50,9 @@ def _acf(x):
 
 def fit_condition(w, *, seed=0, architecture="gated", mode="known",
                   estimator="coupled", steps=300, refresh=20, map_steps=100,
-                  lr=.005, dynamics_weight=.02, n_train=4, triplet_set="nominated"):
+                  lr=.005, dynamics_weight=.02, n_train=4, triplet_set="nominated", regularization=.1):
     if (architecture not in ("gated","static") or mode not in ("oracle","known","misspecified","regional_misspecified")
-            or estimator not in ("coupled","alternating") or min(steps,refresh,map_steps)<1
+            or estimator not in ("coupled","alternating","ridge","joint_cg","joint_posterior","joint_adaptive") or min(steps,refresh,map_steps)<1
             or not 1<=n_train<len(w.x) or lr<=0 or dynamics_weight<0
             or triplet_set not in ("nominated","competing")):
         raise ValueError("invalid benchmark configuration")
@@ -79,19 +80,41 @@ def fit_condition(w, *, seed=0, architecture="gated", mode="known",
         amp*=.8
     th,td,ta,ts=map(f,(h,delay,amp,w.systemic))
 
-    def infer(sel):
+    independent_cache={}
+    solver_history=[]
+    # Approximate EM: conditional draws account for state variance; estimate
+    # diagonal process variances from training data, never oracle innovations.
+    # Known observation noise is privileged in this synthetic diagnostic.
+    adaptive=estimator=="joint_adaptive" and mode!="oracle"
+    if adaptive and w.observation_sd<=0:raise ValueError("adaptive mode requires positive known observation noise")
+    process_var=torch.full((N,),w.observation_sd**2/max(dynamics_weight,1e-5))
+    noise_weight=lambda: (w.observation_sd**2/process_var).clamp(1e-4,10.)
+    def infer(sel,*,samples=False):
         if mode=="oracle":
             return truth[sel].detach()
+        key=(sel.start,sel.stop)
+        if estimator=="ridge" and key in independent_cache:return independent_cache[key]
         model.eval()
         kwargs=dict(tr_seconds=w.tr,hrf_kernel=th,systemic_waveform=ts[sel],
                     vascular_delay_seconds=td,vascular_amplitude=ta,
-                    dynamics_mask=dm,dynamics_weight=dynamics_weight,max_lag_seconds=6.)
-        if estimator=="coupled":
+                    dynamics_mask=dm,dynamics_weight=noise_weight() if adaptive else dynamics_weight,max_lag_seconds=6.)
+        if estimator=="ridge":
+            est=infer_ridge(model,y[sel],rt,regularization=regularization,**kwargs)
+        elif estimator in ("joint_cg","joint_posterior","joint_adaptive"):
+            est=infer_joint_cg(model,y[sel],rt,n_steps=2*map_steps,regularization=regularization,
+                posterior_draws=2 if samples and estimator in ("joint_posterior","joint_adaptive") else 0,
+                observation_sd=w.observation_sd,**kwargs)
+            solver_history.extend(est["history"]+est.get("posterior_history",[]))
+        elif estimator=="coupled":
             est=infer_latent_states_coupled(model,y[sel],rt,n_steps=2*map_steps,**kwargs)
         else:
             est=infer_latent_and_drive_alternating(model,y[sel],rt,n_outer_steps=2,
                          map_steps_first=map_steps,map_steps_refine=map_steps,**kwargs)
-        return est["x_hat"].detach()
+        if samples and "posterior_samples" in est:
+            return est["posterior_samples"].flatten(0,1).detach()
+        x=est["x_hat"].detach()
+        if estimator=="ridge":independent_cache[key]=x
+        return x
 
     burn=max(len(w.lag_seconds)-1,w.hrf.shape[1]-1)
     if burn>=w.x.shape[-1]-2:
@@ -101,10 +124,22 @@ def fit_condition(w, *, seed=0, architecture="gated", mode="known",
     losses=[]
     for step in range(steps):
         if step%refresh==0:
-            xfit=infer(train)
+            xfit=infer(train,samples=True)
+            if adaptive:
+                with torch.no_grad():
+                    _,dd=latent_dynamics_loss(model,xfit,rt,tr_seconds=w.tr,
+                        dynamics_mask=dm,burn_in=burn,return_details=True)
+                    v=dd["residual"][...,burn:].square().mean((0,2)).clamp(1e-4,4.)
+                    process_var.copy_((process_var*v).sqrt())
         model.train()
         opt.zero_grad()
-        loss=latent_dynamics_loss(model,xfit,rt,tr_seconds=w.tr,
+        if adaptive:
+            _,dd=latent_dynamics_loss(model,xfit,rt,tr_seconds=w.tr,
+                        dynamics_mask=dm,burn_in=burn,return_details=True)
+            weight=noise_weight()
+            loss=(dd["residual"][...,burn:].square()*weight[None,:,None]).mean()/weight.mean()
+        else:
+            loss=latent_dynamics_loss(model,xfit,rt,tr_seconds=w.tr,
                         dynamics_mask=dm,burn_in=burn)
         if not torch.isfinite(loss):
             raise RuntimeError("nonfinite training objective")
@@ -115,6 +150,7 @@ def fit_condition(w, *, seed=0, architecture="gated", mode="known",
         if step==0 or (step+1)%refresh==0 or step==steps-1:
             losses.append(float(loss.detach()))
     xhat=infer(test)
+    xtrain=infer(train,samples=True)
     model.eval()
     with torch.no_grad():
         a=_np(model.ssm.effective_A_continuous(dm))
@@ -134,6 +170,9 @@ def fit_condition(w, *, seed=0, architecture="gated", mode="known",
                     vascular_amplitude=ta)["y_hat"])
         _,detail=latent_dynamics_loss(model,truth[test],rt,tr_seconds=w.tr,
                      dynamics_mask=dm,burn_in=burn,return_details=True)
+        _,train_detail=latent_dynamics_loss(model,xtrain,rt,tr_seconds=w.tr,
+                     dynamics_mask=dm,burn_in=burn,return_details=True)
+        innovation_sd_hat=_np(train_detail["residual"][...,burn:].square().mean((0,2)).sqrt())/np.sqrt(w.tr)
         _,inferred=latent_dynamics_loss(model,xhat,rt,tr_seconds=w.tr,
                      dynamics_mask=dm,burn_in=burn,return_details=True)
     xt,xh=w.x[test],_np(xhat)
@@ -181,7 +220,9 @@ def fit_condition(w, *, seed=0, architecture="gated", mode="known",
         x_true=xt,x_hat=xh,y_true=w.y[test],y_hat=yhat,gate_true=gtrue,gate_hat=ghat,
         gate_hat_on_true_history=g_on_truth,hrf_true=w.hrf,hrf_supplied=h,
         delay_true=w.delay,delay_supplied=delay,amplitude_true=w.amplitude,amplitude_supplied=amp,
-        loss_history=np.array(losses),triplets=np.array(triplets),betas_hat=betas)
+        loss_history=np.array(losses),triplets=np.array(triplets),betas_hat=betas,
+        innovation_sd_hat=innovation_sd_hat,innovation_sd_true=w.innovation_sd,
+        solver_relative_residual=np.array([v["relative_residual"] for v in solver_history]))
     return row,arrays
 
 
@@ -231,7 +272,8 @@ def main():
     p.add_argument("--scenarios",nargs="+",choices=SCENARIOS,default=["baseline","gating","source","modulator","pathway","receiver","lag","additive","recurrent","vascular","no_gate","null","scale_alias"])
     p.add_argument("--architectures",nargs="+",choices=("gated","static"),default=["gated"])
     p.add_argument("--modes",nargs="+",choices=("oracle","known","misspecified","regional_misspecified"),default=["known"])
-    p.add_argument("--estimators",nargs="+",choices=("coupled","alternating"),default=["coupled","alternating"])
+    p.add_argument("--estimators",nargs="+",choices=("coupled","alternating","ridge","joint_cg","joint_posterior","joint_adaptive"),default=["coupled","alternating"])
+    p.add_argument("--regularization",type=float,default=.1)
     p.add_argument("--triplet-set",choices=("nominated","competing"),default="nominated")
     p.add_argument("--threads",type=int,default=1)
     args=p.parse_args()
@@ -252,7 +294,7 @@ def main():
                         row,arr=fit_condition(world,seed=seed,architecture=arch,mode=mode,
                               estimator=estimator,steps=args.steps,refresh=args.refresh,
                               map_steps=args.map_steps,lr=args.lr,dynamics_weight=args.dynamics_weight,
-                              n_train=args.train_runs,triplet_set=args.triplet_set)
+                              n_train=args.train_runs,triplet_set=args.triplet_set,regularization=args.regularization)
                         print("  beta %.3f (true %.3f), target MSE %.5f, latent r %.3f" % (
                                row["beta_hat"],row["beta_true"],row["true_history_target_mse"],row["latent_r"]),flush=True)
                         rows.append(row)

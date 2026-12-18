@@ -12,7 +12,7 @@ from neurocircuit.synthetic.mechanism_world import _impulse_hrf, _convolve, _vas
 
 N=5
 TRIPLET=(3,0,2)
-SCENARIOS=("baseline","null","gating","source","modulator","pathway","receiver","lag","additive","recurrent","vascular","no_gate","scale_alias")
+SCENARIOS=("baseline","null","gating","source","modulator","pathway","receiver","lag","additive","recurrent","vascular","no_gate","scale_alias","combined")
 
 
 @dataclass
@@ -76,6 +76,16 @@ def generate_gated(scenario="baseline",*,seed=0,runs=6,frames=192,tr=1.,
         delay[2]+=2.
         amp[2]*=1.8
         offsets[2]+=1.5
+    elif scenario=="combined":
+        # Multiple coexisting mechanisms, including a changed wind/gate.
+        innov[0]*=.7
+        C[0,2]=0.
+        C[0,2,li(5)]=.20
+        beta=1.4
+        A[4,2]+=.08
+        delay[2]+=1.
+        amp[2]*=1.4
+        offsets[2]+=.75
     elif scenario=="scale_alias":
         # Conceptual receiver gain x2 and incoming absolute pathway efficacy /2.
         # The effective C is exactly unchanged, as is the third-region gate.

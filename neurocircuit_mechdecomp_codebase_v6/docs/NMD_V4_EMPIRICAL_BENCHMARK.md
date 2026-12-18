@@ -241,3 +241,7 @@ The cleaned-BOLD control is reproduced with
 `--runs public_data/qc24/hemo --mode bold --architecture persistent
 --steps 180 --lr .0001 --max-baseline-radius .98`, using a new output
 directory. It is still a BOLD-domain analysis, not neural deconvolution.
+
+Follow-up: [Inference and FC attribution benchmark](NMD_V4_INFERENCE_AND_FC_ATTRIBUTION.md)
+compares independent and full-lag conditional inverses, regularization,
+and synthetic between-subject counterfactual FC attribution.

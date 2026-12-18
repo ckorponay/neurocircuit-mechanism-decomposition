@@ -15,6 +15,7 @@ from neurocircuit.atlas.public150 import rois150, masks150
 from neurocircuit.data.public import load_run, subject_split, contiguous_window
 from neurocircuit.inference.alternating import infer_latent_and_drive_alternating
 from neurocircuit.inference.coupled_map import infer_latent_states_coupled
+from neurocircuit.inference.regularized_hrf import infer_ridge, infer_joint_cg
 from neurocircuit.models.model import NeurocircuitMechDecomp
 from neurocircuit.training.losses import latent_dynamics_loss
 from neurocircuit.utils.seed import seed_all
@@ -147,14 +148,14 @@ def project_baseline_radius_(model,route,dyn,tr,limit):
 
 def fit(paths,out,*,arch,mode="neural",steps=120,seed=0,split_seed=0,lr=1e-4,
         map_steps=50,refresh_visits=3,dynamics_weight=.02,estimator="alternating",
-        forecast=True,gate_l1=0.,gate_lr=None,max_baseline_radius=None,radius_refresh=10):
-    if (arch not in ARCHS or mode not in ("bold","neural") or estimator not in ("alternating","coupled")
+        forecast=True,gate_l1=0.,gate_lr=None,max_baseline_radius=None,radius_refresh=10, regularization=.1):
+    if (arch not in ARCHS or mode not in ("bold","neural") or estimator not in ("alternating","coupled","ridge","joint_cg")
         or min(steps,map_steps,refresh_visits)<1 or lr<=0 or dynamics_weight<0 or gate_l1<0
         or (gate_lr is not None and (gate_lr<=0 or arch!="gated"))
         or radius_refresh<1 or (max_baseline_radius is not None and
             (not 0<max_baseline_radius<1 or arch not in ("persistent","gated")))):
         raise ValueError("Invalid configuration")
-    if estimator=="coupled" and arch not in ("persistent","gated"):
+    if estimator in ("coupled","joint_cg") and arch not in ("persistent","gated"):
         raise ValueError("Coupled inference is restricted to persistent architectures here")
     rois=rois150(); ids=[r.roi_id for r in rois]
     paths=list(map(Path,paths))
@@ -185,17 +186,28 @@ def fit(paths,out,*,arch,mode="neural",steps=120,seed=0,split_seed=0,lr=1e-4,
     numerator=sum((data[i][...,:-1]*data[i][...,1:]).sum((0,2)) for i in train)
     denominator=sum(data[i][...,:-1].square().sum((0,2)) for i in train)
     ar=numerator/denominator.clamp_min(1e-8)
+    independent_cache={}
+    solver_history=[]
     def infer(i,z=None):
-        z=data[i] if z is None else z
+        full=z is None
+        if full and estimator=="ridge" and i in independent_cache:return independent_cache[i]
+        z=data[i] if full else z
         if mode=="bold":return z,None
         model.eval()
         ek=dict(**kwargs,hrf_kernel=hrs[i],dynamics_weight=dynamics_weight)
-        if estimator=="coupled":
+        if estimator=="ridge":
+            est=infer_ridge(model,z,route,regularization=regularization,**ek)
+        elif estimator=="joint_cg":
+            est=infer_joint_cg(model,z,route,n_steps=2*map_steps,regularization=regularization,**ek)
+            solver_history.extend(est["history"])
+        elif estimator=="coupled":
             est=infer_latent_states_coupled(model,z,route,n_steps=2*map_steps,**ek)
         else:
             est=infer_latent_and_drive_alternating(model,z,route,n_outer_steps=2,
                     map_steps_first=map_steps,map_steps_refine=map_steps,**ek)
-        return est["x_hat"].detach(),est
+        answer=est["x_hat"].detach(),est
+        if full and estimator=="ridge":independent_cache[i]=answer
+        return answer
     def loss(x,details=False):
         return latent_dynamics_loss(model,x,route,**kwargs,burn_in=burn,return_details=details)
     order=[];rng=np.random.default_rng(seed)
@@ -293,7 +305,7 @@ def fit(paths,out,*,arch,mode="neural",steps=120,seed=0,split_seed=0,lr=1e-4,
     _write_csv(out/"gates.csv",gate_rows)
     cfg=dict(architecture=arch,mode=mode,steps=steps,seed=seed,split_seed=split_seed,lr=lr,
              map_steps=map_steps,refresh_visits=refresh_visits,dynamics_weight=dynamics_weight,
-             estimator=estimator,gate_l1=gate_l1,gate_lr=gate_lr,forecast=forecast,baseline_companion_radius=stable,
+             estimator=estimator,regularization=regularization,solver_history=solver_history,gate_l1=gate_l1,gate_lr=gate_lr,forecast=forecast,baseline_companion_radius=stable,
              radius_limit=max_baseline_radius,radius_history=radius_history,
              paths=[str(p) for p in paths],splits=splits,roi_ids=ids,training_loss=history)
     (out/"config.json").write_text(json.dumps(cfg,indent=2,allow_nan=False)+"\n")
@@ -315,7 +327,8 @@ def main():
     p.add_argument("--gate-lr",type=float,help="Optional separate learning rate for unitless gate coefficients")
     p.add_argument("--max-baseline-radius",type=float,help="Experimental periodic zero-context spectral radius projection")
     p.add_argument("--radius-refresh",type=int,default=10)
-    p.add_argument("--estimator",choices=("alternating","coupled"),default="alternating")
+    p.add_argument("--estimator",choices=("alternating","coupled","ridge","joint_cg"),default="alternating")
+    p.add_argument("--regularization",type=float,default=.1)
     p.add_argument("--no-forecast",action="store_true")
     p.add_argument("--threads",type=int,default=1)
     a=p.parse_args();torch.set_num_threads(a.threads)
@@ -323,6 +336,6 @@ def main():
         steps=a.steps,seed=a.seed,split_seed=a.split_seed,lr=a.lr,map_steps=a.map_steps,
         refresh_visits=a.refresh_visits,dynamics_weight=a.dynamics_weight,
         estimator=a.estimator,forecast=not a.no_forecast,gate_l1=a.gate_l1,gate_lr=a.gate_lr,
-        max_baseline_radius=a.max_baseline_radius,radius_refresh=a.radius_refresh)
+        max_baseline_radius=a.max_baseline_radius,radius_refresh=a.radius_refresh,regularization=a.regularization)
 
 if __name__=="__main__":main()

@@ -1,0 +1,199 @@
+"""Experimental, fixed-HRF inverse solvers. No circular convolution.
+
+Ridge uses a parcel-independent Gaussian difference prior. Joint CG uses
+the entire persistent lag operator, holding any third-region gates fixed
+during each linear solve. The latter is exact for a static persistent model
+(up to CG tolerance), conditional, not an exact nonlinear/gated posterior.
+Neither assumes that the supplied HRF is the true HRF.
+"""
+from __future__ import annotations
+import math
+import torch
+import torch.nn.functional as F
+from neurocircuit.models.observation_model import causal_hrf_convolution
+
+
+def _design(h, t):
+    ix = torch.arange(t, device=h.device)
+    lag = ix[:, None] - ix[None, :]
+    return h[..., lag.clamp(0, h.shape[-1]-1)] * ((lag >= 0) & (lag < h.shape[-1]))
+
+
+def _setup(model, y, hrf_kernel, tr_seconds, hrf_gain=None, **vascular):
+    if y.ndim != 3 or y.shape[-1] < 2 or not torch.isfinite(y).all():
+        raise ValueError("expected finite [B,R,T] with T >= 2")
+    h = hrf_kernel.to(y)
+    if h.ndim == 2:
+        h = h[None].expand(y.shape[0], -1, -1)
+    if h.ndim != 3 or h.shape[:2] != y.shape[:2] or not torch.isfinite(h).all():
+        raise ValueError("invalid HRF")
+    kw = dict(hrf_kernel=hrf_kernel, tr_seconds=tr_seconds, hrf_gain=hrf_gain, **vascular)
+    sys = model.observe_latent(torch.zeros_like(y), **kw)["systemic_bold"]
+    if hrf_gain is not None:
+        h = h * hrf_gain.to(y).reshape(-1, y.shape[1], 1)
+    return h, y-sys, kw
+
+
+@torch.no_grad()
+def infer_ridge(model, y_observed, anat_mask=None, *, hrf_kernel, tr_seconds,
+                regularization=.1, l2_weight=1e-3, observation_sd=None,
+                hrf_gain=None, systemic_waveform=None, vascular_delay_seconds=None,
+                vascular_amplitude=None, **unused):
+    """Exact independent posterior mean; optional conditional posterior diagonal.
+
+    The objective is ||y-Hx||² + regularization*||diff(x)||² + l2_weight*||x||².
+    If supplied, observation_sd scales conditional Gaussian posterior
+    variance. No HRF uncertainty or estimated circuit enters this prior.
+    """
+    if regularization < 0 or l2_weight <= 0 or (observation_sd is not None and observation_sd < 0):
+        raise ValueError("invalid ridge penalties or observation noise")
+    y = y_observed
+    h, yc, kw = _setup(model, y, hrf_kernel, tr_seconds, hrf_gain,
+        systemic_waveform=systemic_waveform, vascular_delay_seconds=vascular_delay_seconds,
+        vascular_amplitude=vascular_amplitude)
+    T = y.shape[-1]
+    # Chunk parcels to bound peak memory on long scans; share the same causal convention.
+    ident = torch.eye(T, dtype=torch.float64, device=y.device)
+    D = ident[1:] - ident[:-1]
+    prior = regularization*(D.T@D) + l2_weight*ident
+    xs, variances = [], []
+    for start in range(0, y.shape[1], 16):
+        H = _design(h[:, start:start+16].double(), T)
+        ht = H.transpose(-1, -2)
+        chol = torch.linalg.cholesky(ht@H + prior)
+        x = torch.cholesky_solve(ht@yc[:,start:start+16].double().unsqueeze(-1), chol)
+        xs.append(x.squeeze(-1).to(y))
+        if observation_sd is not None:
+            variances.append((torch.cholesky_inverse(chol).diagonal(dim1=-2,dim2=-1)
+                              *observation_sd**2).to(y))
+    x = torch.cat(xs, dim=1)
+    ret = dict(x_hat=x, observation=model.observe_latent(x,y_observed=y,**kw))
+    if variances: ret["conditional_variance"]=torch.cat(variances,dim=1)
+    return ret
+
+
+def _hrf_adjoint(v, h):
+    # H^T v: sum of future residuals; padding rather than circular wrap.
+    return (F.pad(v, (0, h.shape[-1]-1)).unfold(-1,h.shape[-1],1)*h.unsqueeze(-2)).sum(-1)
+
+
+def _operators(ad, bd, c, t, gate_edges=None, gates=None):
+    """Linear residual and adjoint including all sampled lag coefficients.
+
+    Gates (if present) are conditioned on the preceding state estimate.
+    """
+    n, _, L = c.shape
+    # blocks[k] map x[t-k] to predicted x[t+1].
+    blocks = torch.einsum("ij,kjl->lik",bd,c)
+    blocks[0] += ad
+    if gate_edges is not None:
+        src,tgt=gate_edges.T
+        coeff=c[src,tgt]
+        bcol=bd[:,tgt]
+        delta=gates[...,:-1]-1.
+    def pred(x):
+        out=torch.zeros_like(x[...,:-1])
+        for k in range(min(L,t-1)):
+            out[...,k:] += blocks[k]@x[...,:t-1-k]
+            if gate_edges is not None:
+                change=coeff[:,k][None,:,None]*delta[...,k:]*x[:,src,:t-1-k]
+                out[...,k:] += bcol@change
+        return out
+    def forward(x):
+        return x[...,1:]-pred(x)
+    def adjoint(v):
+        out=F.pad(v,(1,0))
+        for k in range(min(L,t-1)):
+            out[...,:t-1-k] -= blocks[k].T@v[...,k:]
+            if gate_edges is not None:
+                change=coeff[:,k][None,:,None]*delta[...,k:]*(bcol.T@v[...,k:])
+                out[...,:t-1-k].index_add_(1,src,-change)
+        return out
+    return forward,adjoint
+
+
+def _cg(matvec, b, x, diagonal, steps, tol):
+    r=b-matvec(x); z=r/diagonal; p=z.clone()
+    # Separate CG systems for each run; never couple different subjects.
+    inner=lambda a,b:(a*b).sum((1,2),keepdim=True)
+    rz=inner(r,z)
+    bn=inner(b,b).sqrt().clamp_min(1e-12)
+    for i in range(steps):
+        ap=matvec(p)
+        alpha=rz/inner(p,ap).clamp_min(1e-30)
+        x=x+alpha*p
+        r=r-alpha*ap
+        if float((inner(r,r).sqrt()/bn).max())<=tol:break
+        z=r/diagonal
+        new=inner(r,z)
+        p=z+(new/rz.clamp_min(1e-30))*p
+        rz=new
+    # Recompute the actual residual rather than rely on recursively updated r.
+    rel=float((inner(b-matvec(x),b-matvec(x)).sqrt()/bn).max())
+    return x,dict(iterations=i+1,relative_residual=rel,converged=rel<=tol)
+
+
+@torch.no_grad()
+def infer_joint_cg(model, y_observed, anat_mask, *, hrf_kernel, tr_seconds,
+                   dynamics_mask=None, dynamics_weight=.02, l2_weight=1e-5,
+                   regularization=.1, max_lag_seconds=6., n_steps=100,
+                   n_outer_steps=2, tol=1e-5, posterior_draws=0,
+                   observation_sd=None, initial_x=None, hrf_gain=None,
+                   systemic_waveform=None, vascular_delay_seconds=None,
+                   vascular_amplitude=None):
+    """Conditional Gaussian joint MAP/mean, optionally with posterior samples.
+
+    Includes persistent lag history in the normal operator, not a frozen
+    additive drive. With gating, iteratively freezes the gates, so posterior
+    samples are conditional on the final frozen gate, A, C and supplied HRF.
+    If observation_sd is provided, perturb-and-solve draws have covariance
+    observation_sd² * precision^{-1} for a converged linear solve.
+    """
+    if (l2_weight<=0 or n_steps<1 or n_outer_steps<1 or
+        tol<=0 or posterior_draws<0 or (posterior_draws and
+        (observation_sd is None or observation_sd<=0))):
+        raise ValueError("invalid CG configuration")
+    p=model.transformer.persistent
+    if p is None: raise ValueError("persistent routing required")
+    y=y_observed
+    h,yc,kw=_setup(model,y,hrf_kernel,tr_seconds,hrf_gain,
+        systemic_waveform=systemic_waveform,vascular_delay_seconds=vascular_delay_seconds,
+        vascular_amplitude=vascular_amplitude)
+    T=y.shape[-1]
+    weight=torch.as_tensor(dynamics_weight,dtype=y.dtype,device=y.device)
+    if weight.ndim not in (0,1) or (weight.ndim==1 and weight.shape!=(y.shape[1],)) or not torch.isfinite(weight).all() or (weight<0).any():
+        raise ValueError("dynamics_weight must be nonnegative scalar or per-region vector")
+    lam=weight.expand(y.shape[1])[None,:,None]*T/(T-1)  # match mean objective
+    ad,bd=model.dynamics_matrices(tr_seconds=tr_seconds,
+        dynamics_mask=anat_mask if dynamics_mask is None else dynamics_mask)
+    grid=torch.arange(int(math.floor(max_lag_seconds/tr_seconds+1e-9))+1,
+                      dtype=y.dtype,device=y.device)*tr_seconds
+    c=p.effective_kernel(anat_mask,grid)
+    x=(infer_ridge(model,y,anat_mask,regularization=regularization,**kw)["x_hat"]
+       if initial_x is None and p.modulation is not None else
+       (torch.zeros_like(y) if initial_x is None else initial_x.clone()))
+    if x.shape!=y.shape: raise ValueError("initial_x must match y")
+    rhs=_hrf_adjoint(yc,h)
+    # diagonal of H^T H; approximate dynamics diagonal for preconditioning
+    diag=_hrf_adjoint(torch.ones_like(y),h.square())+lam+(ad.square().T@lam)+l2_weight
+    history=[]
+    for _ in range(n_outer_steps if p.modulation is not None else 1):
+        e=p.modulation.edges if p.modulation is not None else None
+        g=p.modulation(x,anat_mask) if e is not None else None
+        forward,adjoint=_operators(ad,bd,c,T,e,g)
+        def normal(z):
+            return _hrf_adjoint(causal_hrf_convolution(z,h),h)+adjoint(lam*forward(z))+l2_weight*z
+        x,info=_cg(normal,rhs,x,diag,n_steps,tol)
+        history.append(info)
+    ret=dict(x_hat=x, observation=model.observe_latent(x,y_observed=y,**kw),history=history)
+    if posterior_draws:
+        samples=[]; convergence=[]
+        for _ in range(posterior_draws):
+            # RHS perturbation has covariance sigma² * normal.
+            noise=(_hrf_adjoint(torch.randn_like(y),h)
+                   +adjoint(lam.sqrt()*torch.randn_like(y[...,:-1]))
+                   +math.sqrt(l2_weight)*torch.randn_like(y))
+            z,info=_cg(normal,noise,torch.zeros_like(y),diag,n_steps,tol)
+            samples.append(x+observation_sd*z);convergence.append(info)
+        ret.update(posterior_samples=torch.stack(samples),posterior_history=convergence)
+    return ret
