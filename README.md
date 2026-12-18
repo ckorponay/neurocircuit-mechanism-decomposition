@@ -4,6 +4,8 @@
 
 > **New to the experimental V4 development branch?** Start with the [V4 student guide](neurocircuit_mechdecomp_codebase_v6/docs/STUDENT_GUIDE_V4.md) for the latest implementation, development history, and hands-on experiments. The portable quick start below describes the existing public-data workflow; the guide also identifies the newer experimental estimators.
 
+For the exploratory four-run HCP-YA validation on an institutional Slurm cluster, see the [HCP-YA repeat-acquisition pilot guide](neurocircuit_mechdecomp_codebase_v6/docs/HCPYA_REPEAT_VALIDATION.md).
+
 ## Overview
 
 Neurocircuit Mechanism Decomposition (NMD) is a research framework for investigating the latent neural and physiological processes underlying functional MRI (fMRI) signals. Its central objective is to move beyond descriptive functional connectivity toward temporally resolved, anatomically informed models of circuit interactions.

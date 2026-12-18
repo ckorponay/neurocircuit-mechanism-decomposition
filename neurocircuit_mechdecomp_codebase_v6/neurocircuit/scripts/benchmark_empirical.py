@@ -84,10 +84,19 @@ def load_records(paths,mode,ids):
     return records,hrs
 
 
-def make_model(arch,seed):
+def atlas_spec(atlas):
+    if atlas == "public150":
+        return rois150(), masks150()
+    if atlas == "cbgtc_v1":
+        from neurocircuit.atlas.cbgtc_v1 import canonical_rois, build_routing_mask, build_dynamics_mask
+        return canonical_rois(), (build_routing_mask("core"), build_dynamics_mask("core"))
+    raise ValueError(f"Unknown atlas: {atlas}")
+
+
+def make_model(arch,seed,n_regions=150):
     seed_all(seed)
     persistent=arch in ("persistent","gated")
-    model=NeurocircuitMechDecomp(150,n_cortical_regions=100,cortical_low_rank_rank=8,
+    model=NeurocircuitMechDecomp(n_regions,n_cortical_regions=100,cortical_low_rank_rank=8,
         d_model=24,lag_interaction_dim=8,lag_embedding_mode="seconds",max_lag_seconds=6.,
         attention_mode="persistent_kernel" if persistent else "edge_conditioned_sparse",
         legacy_oldest_first=False,ssm_parameterization="continuous",
@@ -149,7 +158,8 @@ def project_baseline_radius_(model,route,dyn,tr,limit):
 
 def fit(paths,out,*,arch,mode="neural",steps=120,seed=0,split_seed=0,lr=1e-4,
         map_steps=50,refresh_visits=3,dynamics_weight=.02,estimator="alternating",
-        forecast=True,gate_l1=0.,gate_lr=None,max_baseline_radius=None,radius_refresh=10, regularization=.1):
+        forecast=True,gate_l1=0.,gate_lr=None,max_baseline_radius=None,radius_refresh=10, regularization=.1,
+        atlas="public150",max_frames=0):
     if (arch not in ARCHS or mode not in ("bold","neural") or estimator not in ("alternating","coupled","ridge","joint_cg","joint_calibrated","joint_calibrated_em","joint_spectral")
         or min(steps,map_steps,refresh_visits)<1 or lr<=0 or dynamics_weight<0 or gate_l1<0
         or (gate_lr is not None and (gate_lr<=0 or arch!="gated"))
@@ -158,7 +168,9 @@ def fit(paths,out,*,arch,mode="neural",steps=120,seed=0,split_seed=0,lr=1e-4,
         raise ValueError("Invalid configuration")
     if estimator in ("coupled","joint_cg","joint_calibrated","joint_calibrated_em","joint_spectral") and arch not in ("persistent","gated"):
         raise ValueError("Coupled inference is restricted to persistent architectures here")
-    rois=rois150(); ids=[r.roi_id for r in rois]
+    if max_frames<0 or (atlas!="public150" and arch!="persistent"):
+        raise ValueError("Non-public150 pilot supports persistent architecture only")
+    rois,masks=atlas_spec(atlas); ids=[r.roi_id for r in rois]
     paths=list(map(Path,paths))
     records,hrs=load_records(paths,mode,ids)
     tr=records[0].tr_seconds
@@ -166,14 +178,14 @@ def fit(paths,out,*,arch,mode="neural",steps=120,seed=0,split_seed=0,lr=1e-4,
         raise ValueError("Use single-TR cohort for this matched benchmark")
     splits=subject_split(records,seed=split_seed)
     burn=max(4,int(np.ceil(6/tr)))
-    wins=[contiguous_window(r,0,max(48,burn+10)) for r in records]
+    wins=[contiguous_window(r,max_frames,max(48,burn+10)) for r in records]
     raw=[torch.tensor(r.timeseries[:,w],dtype=torch.float32)[None] for r,w in zip(records,wins)]
     data=[_norm(z) for z in raw]
-    route,dyn=map(torch.tensor,masks150())
-    targets=sorted({j for k,i,j in candidates()})
+    route,dyn=map(torch.tensor,masks)
     striatum=[i for i,r in enumerate(rois) if r.group=="S"]
+    targets=sorted({j for k,i,j in candidates()}) if atlas=="public150" else striatum
     train=[i for i,s in enumerate(splits) if s=="train"]
-    model=make_model(arch,seed)
+    model=make_model(arch,seed,len(ids))
     model.initialize_routing_(route)
     gate=model.transformer.persistent.modulation if arch=="gated" else None
     if gate_lr is None:
@@ -338,7 +350,7 @@ def fit(paths,out,*,arch,mode="neural",steps=120,seed=0,split_seed=0,lr=1e-4,
                     m[k]=float(v)
         rows.append(m);_write_csv(out/"metrics.csv",rows)
     _write_csv(out/"gates.csv",gate_rows)
-    cfg=dict(architecture=arch,mode=mode,steps=steps,seed=seed,split_seed=split_seed,lr=lr,
+    cfg=dict(atlas=atlas,max_frames=max_frames,architecture=arch,mode=mode,steps=steps,seed=seed,split_seed=split_seed,lr=lr,
              map_steps=map_steps,refresh_visits=refresh_visits,dynamics_weight=dynamics_weight,
              estimator=estimator,regularization=regularization,solver_history=solver_history,gate_l1=gate_l1,gate_lr=gate_lr,forecast=forecast,baseline_companion_radius=stable,
              radius_limit=max_baseline_radius,radius_history=radius_history,
@@ -358,6 +370,8 @@ def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--runs",required=True);p.add_argument("--out-dir",required=True)
     p.add_argument("--architecture",choices=ARCHS,required=True)
+    p.add_argument("--atlas",choices=("public150","cbgtc_v1"),default="public150")
+    p.add_argument("--max-frames",type=int,default=0)
     p.add_argument("--mode",choices=("bold","neural"),default="neural")
     p.add_argument("--steps",type=int,default=120);p.add_argument("--seed",type=int,default=0)
     p.add_argument("--split-seed",type=int,default=0)
@@ -376,6 +390,6 @@ def main():
         steps=a.steps,seed=a.seed,split_seed=a.split_seed,lr=a.lr,map_steps=a.map_steps,
         refresh_visits=a.refresh_visits,dynamics_weight=a.dynamics_weight,
         estimator=a.estimator,forecast=not a.no_forecast,gate_l1=a.gate_l1,gate_lr=a.gate_lr,
-        max_baseline_radius=a.max_baseline_radius,radius_refresh=a.radius_refresh,regularization=a.regularization)
+        max_baseline_radius=a.max_baseline_radius,radius_refresh=a.radius_refresh,regularization=a.regularization,atlas=a.atlas,max_frames=a.max_frames)
 
 if __name__=="__main__":main()
