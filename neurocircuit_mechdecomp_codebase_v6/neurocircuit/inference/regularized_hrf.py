@@ -113,7 +113,9 @@ def _operators(ad, bd, c, t, gate_edges=None, gates=None):
 
 
 def _cg(matvec, b, x, diagonal, steps, tol):
-    r=b-matvec(x); z=r/diagonal; p=z.clone()
+    # A callable applies an SPD approximate inverse; tensor retains Jacobi.
+    apply=diagonal if callable(diagonal) else lambda v:v/diagonal
+    r=b-matvec(x); z=apply(r); p=z.clone()
     # Separate CG systems for each run; never couple different subjects.
     inner=lambda a,b:(a*b).sum((1,2),keepdim=True)
     rz=inner(r,z)
@@ -124,7 +126,7 @@ def _cg(matvec, b, x, diagonal, steps, tol):
         x=x+alpha*p
         r=r-alpha*ap
         if float((inner(r,r).sqrt()/bn).max())<=tol:break
-        z=r/diagonal
+        z=apply(r)
         new=inner(r,z)
         p=z+(new/rz.clamp_min(1e-30))*p
         rz=new
@@ -133,13 +135,47 @@ def _cg(matvec, b, x, diagonal, steps, tol):
     return x,dict(iterations=i+1,relative_residual=rel,converged=rel<=tol)
 
 
+def _temporal_block_preconditioner(h, ad, bd, c, obs_weight, lam, l2_weight, t):
+    """SPD parcelwise temporal inverse approximation for the static model.
+
+    Retain the complete causal HRF and self-transition/lag operators.
+    Ignore cross-parcel couplings only in the preconditioner, never in
+    the true normal operator, likelihood, objective or perturbation RHS.
+    Chunk the factorizations to limit memory and use float64 Cholesky.
+    """
+    B,R=h.shape[:2]
+    if B*R*t*t>50_000_000:
+        raise ValueError("Temporal block preconditioner exceeds memory guard; use shorter windows or diagonal")
+    blocks=torch.einsum("ij,kjl->lik",bd,c)
+    blocks[0]+=ad
+    self_coeff=blocks.diagonal(dim1=1,dim2=2).T.double()
+    lag=torch.arange(t-1,device=h.device)[:,None]-torch.arange(t,device=h.device)[None,:]
+    valid=(lag>=0)&(lag<blocks.shape[0])
+    eye=torch.eye(t,device=h.device,dtype=torch.float64)
+    ow=obs_weight.expand(B,R,1).double()
+    dw=lam.expand(B,R,1).double()
+    factors=[]
+    for start in range(0,R,16):
+        stop=min(start+16,R)
+        H=_design(h[:,start:stop].double(),t)
+        D=eye[1:]-self_coeff[start:stop,lag.clamp(0,blocks.shape[0]-1)]*valid
+        block=(H.transpose(-1,-2)@H)*ow[:,start:stop,:,None]
+        block+=(D.transpose(-1,-2)@D)[None]*dw[:,start:stop,:,None]
+        block+=l2_weight*eye
+        factors.append((start,stop,torch.linalg.cholesky(block)))
+    def apply(v):
+        return torch.cat([torch.cholesky_solve(v[:,a:b].double().unsqueeze(-1),L).squeeze(-1).to(v)
+                          for a,b,L in factors],dim=1)
+    return apply
+
+
 @torch.no_grad()
 def infer_joint_cg(model, y_observed, anat_mask, *, hrf_kernel, tr_seconds,
                    dynamics_mask=None, dynamics_weight=.02, l2_weight=1e-5,
                    regularization=.1, max_lag_seconds=6., n_steps=100,
                    n_outer_steps=2, tol=1e-5, posterior_draws=0,
                    observation_sd=None, observation_var=None, process_var=None, antithetic=False,
-                   initial_x=None, hrf_gain=None,
+                   initial_x=None, hrf_gain=None, preconditioner="diagonal",
                    systemic_waveform=None, vascular_delay_seconds=None,
                    vascular_amplitude=None):
     """Conditional Gaussian joint MAP/mean, optionally with posterior samples.
@@ -159,6 +195,10 @@ def infer_joint_cg(model, y_observed, anat_mask, *, hrf_kernel, tr_seconds,
         raise ValueError("invalid CG configuration")
     p=model.transformer.persistent
     if p is None: raise ValueError("persistent routing required")
+    if preconditioner not in ("diagonal","temporal_block"):
+        raise ValueError("Unknown preconditioner")
+    if preconditioner=="temporal_block" and p.modulation is not None:
+        raise ValueError("Temporal block solver is experimental and static-persistent only")
     y=y_observed
     h,yc,kw=_setup(model,y,hrf_kernel,tr_seconds,hrf_gain,
         systemic_waveform=systemic_waveform,vascular_delay_seconds=vascular_delay_seconds,
@@ -198,6 +238,8 @@ def infer_joint_cg(model, y_observed, anat_mask, *, hrf_kernel, tr_seconds,
     rhs=_hrf_adjoint(obs_weight*yc,h)
     # diagonal of H^T H; approximate dynamics diagonal for preconditioning
     diag=_hrf_adjoint(obs_weight*torch.ones_like(y),h.square())+lam+(ad.square().T@lam)+l2_weight
+    precond=(_temporal_block_preconditioner(h,ad,bd,c,obs_weight,lam,l2_weight,T)
+             if preconditioner=="temporal_block" else diag)
     history=[]
     for _ in range(n_outer_steps if p.modulation is not None else 1):
         e=p.modulation.edges if p.modulation is not None else None
@@ -205,7 +247,7 @@ def infer_joint_cg(model, y_observed, anat_mask, *, hrf_kernel, tr_seconds,
         forward,adjoint=_operators(ad,bd,c,T,e,g)
         def normal(z):
             return _hrf_adjoint(obs_weight*causal_hrf_convolution(z,h),h)+adjoint(lam*forward(z))+l2_weight*z
-        x,info=_cg(normal,rhs,x,diag,n_steps,tol)
+        x,info=_cg(normal,rhs,x,precond,n_steps,tol)
         history.append(info)
     ret=dict(x_hat=x, observation=model.observe_latent(x,y_observed=y,**kw),history=history)
     if posterior_draws:
@@ -215,7 +257,7 @@ def infer_joint_cg(model, y_observed, anat_mask, *, hrf_kernel, tr_seconds,
             noise=(_hrf_adjoint(obs_weight.sqrt()*torch.randn_like(y),h)
                    +adjoint(lam.sqrt()*torch.randn_like(y[...,:-1]))
                    +math.sqrt(l2_weight)*torch.randn_like(y))
-            z,info=_cg(normal,noise,torch.zeros_like(y),diag,n_steps,tol)
+            z,info=_cg(normal,noise,torch.zeros_like(y),precond,n_steps,tol)
             samples.append(x+sample_scale*z)
             if antithetic:samples.append(x-sample_scale*z)
             convergence.append(info)

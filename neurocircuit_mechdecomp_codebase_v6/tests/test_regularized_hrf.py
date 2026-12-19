@@ -77,3 +77,36 @@ def test_joint_cg_solves_static_normal_equations_and_freezes_parameters():
     (grad,)=torch.autograd.grad(obj,x)
     assert grad.abs().max()<1e-7
     for k,v in m.state_dict().items():torch.testing.assert_close(before[k],v)
+
+
+def test_temporal_block_preconditioner_same_conditional_solution_and_draw():
+    torch.manual_seed(5)
+    m=model(3).double()
+    route=torch.tensor([[False,True,False],[False,False,True],[True,False,False]])
+    m.initialize_routing_(route)
+    y=torch.randn(2,3,24,dtype=torch.float64)
+    h=torch.tensor([[0.,.2,.5,.3],[0.,.4,.6,0.],[.1,.1,.4,.4]],dtype=y.dtype)
+    q=torch.tensor([.02,.4,.05],dtype=y.dtype)
+    r=torch.tensor([.08,.02,.5],dtype=y.dtype)
+    args=dict(hrf_kernel=h,tr_seconds=.72,dynamics_mask=route,process_var=q,
+              observation_var=r,n_steps=500,tol=1e-9,posterior_draws=1,antithetic=True)
+    torch.manual_seed(42);a=infer_joint_cg(m,y,route,**args)
+    torch.manual_seed(42);b=infer_joint_cg(m,y,route,preconditioner="temporal_block",**args)
+    for result in (a,b):
+        assert result["history"][-1]["converged"]
+        assert result["posterior_history"][-1]["converged"]
+    torch.testing.assert_close(a["x_hat"],b["x_hat"],atol=2e-7,rtol=2e-7)
+    torch.testing.assert_close(a["posterior_samples"],b["posterior_samples"],atol=2e-7,rtol=2e-7)
+
+
+def test_temporal_block_exact_for_uncoupled_parcels():
+    m=model(3).double()
+    route=torch.zeros(3,3,dtype=torch.bool)
+    m.initialize_routing_(route)
+    h=torch.tensor([[0.,.2,.5,.3]]*3,dtype=torch.float64)
+    y=torch.randn(1,3,40,dtype=torch.float64)
+    res=infer_joint_cg(m,y,route,hrf_kernel=h,tr_seconds=.72,dynamics_mask=route,
+         observation_var=torch.tensor([1.,.1,.01]),process_var=torch.tensor([.01,.1,1.]),
+         preconditioner="temporal_block",n_steps=5,tol=1e-9)
+    assert res["history"][-1]["converged"]
+    assert res["history"][-1]["iterations"]==1
