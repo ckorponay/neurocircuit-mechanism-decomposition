@@ -17,7 +17,7 @@ import torch
 from neurocircuit.data.public import contiguous_window
 from neurocircuit.inference.regularized_hrf import infer_joint_cg
 from neurocircuit.scripts.benchmark_empirical import (
-    atlas_spec, load_records, make_model, _norm, _mse, _write_csv)
+    atlas_spec, load_records, make_model, _norm, _mse, _write_csv, verify_circuit_mode)
 
 
 @torch.no_grad()
@@ -33,7 +33,8 @@ def diagnose(checkpoint, out, *, budgets=(40,100,200,400),
     if (cfg["atlas"]!="cbgtc_v1" or cfg["mode"]!="neural" or
         cfg["architecture"]!="persistent" or not cfg.get("noise_calibration")):
         raise ValueError("Expected calibrated static persistent HCP-YA neural checkpoint")
-    ids=cfg["roi_ids"];rois,masks=atlas_spec("cbgtc_v1")
+    circuit_mode=cfg.get("circuit_mode","anatomical")
+    ids=cfg["roi_ids"];rois,masks=atlas_spec("cbgtc_v1",circuit_mode)
     route,dyn=map(torch.tensor,(ck["routing_mask"],ck["dynamics_mask"]))
     if [r.roi_id for r in rois]!=ids or not all(np.array_equal(a,b) for a,b in zip(masks,(route,dyn))):
         raise ValueError("Checkpoint atlas/mask mismatch")
@@ -46,8 +47,9 @@ def diagnose(checkpoint, out, *, budgets=(40,100,200,400),
     if not selected:raise ValueError("No train/validation scans")
     paths=[Path(cfg["paths"][i]) for _,i in selected]
     records,hrs=load_records(paths,"neural",ids)
-    model=make_model("persistent",cfg["seed"],len(ids))
+    model=make_model("persistent",cfg["seed"],len(ids),circuit_mode)
     model.load_state_dict(ck["model_state_dict"]);model.eval()
+    verify_circuit_mode(model,route,dyn,circuit_mode)
     dtype=torch.float64 if precision=="float64" else torch.float32
     model=model.to(dtype=dtype)
     noise=cfg["noise_calibration"]

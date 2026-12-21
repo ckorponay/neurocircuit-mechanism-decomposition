@@ -188,3 +188,26 @@ def test_group_cli_passes_preconditioner(monkeypatch, tmp_path):
     assert calls[0]["preconditioner"] == "temporal_block"
     assert calls[0]["estimator"] == "joint_calibrated"
     assert calls[0]["map_steps"] == 20
+
+
+def test_independent_control_disables_all_cross_region_terms():
+    import torch
+    from neurocircuit.scripts.benchmark_empirical import verify_circuit_mode
+    from neurocircuit.training.losses import latent_dynamics_loss
+    torch.set_num_threads(1)
+    rois,(rm,dm)=atlas_spec("cbgtc_v1","independent")
+    route,dyn=map(torch.tensor,(rm,dm))
+    assert not route.any() and not dyn.any()
+    model=make_model("persistent",0,len(rois),"independent")
+    full=make_model("persistent",0,len(rois))
+    torch.testing.assert_close(model.ssm.decay_raw,full.ssm.decay_raw)
+    model.initialize_routing_(route)
+    verify_circuit_mode(model,route,dyn,"independent")
+    opt=torch.optim.Adam(model.parameters(),lr=1e-3)
+    x=torch.randn(1,len(rois),24)
+    loss=latent_dynamics_loss(model,x,route,tr_seconds=.72,dynamics_mask=dyn,
+                              max_lag_seconds=6.,burn_in=9)
+    loss.backward();opt.step();model.project_routing_()
+    verify_circuit_mode(model,route,dyn,"independent")
+    p=model.transformer.persistent
+    assert torch.count_nonzero(p.effective_kernel(route,p.anchor_lag_seconds))==0

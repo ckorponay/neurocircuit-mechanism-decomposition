@@ -23,6 +23,7 @@ from neurocircuit.utils.seed import seed_all
 from neurocircuit.utils.solver_policy import CG_PRECONDITIONERS, validate_preconditioner, solve_cg
 
 ARCHS=("v3.5","v4","persistent","gated")
+CIRCUIT_MODES=("anatomical","independent")
 
 
 def candidates():
@@ -85,16 +86,24 @@ def load_records(paths,mode,ids):
     return records,hrs
 
 
-def atlas_spec(atlas):
-    if atlas == "public150":
+def atlas_spec(atlas,circuit_mode="anatomical"):
+    if circuit_mode not in CIRCUIT_MODES:
+        raise ValueError("Unknown circuit mode")
+    if atlas == "public150" and circuit_mode=="anatomical":
         return rois150(), masks150()
     if atlas == "cbgtc_v1":
         from neurocircuit.atlas.cbgtc_v1 import canonical_rois, build_routing_mask, build_dynamics_mask
-        return canonical_rois(), (build_routing_mask("core"), build_dynamics_mask("core"))
-    raise ValueError(f"Unknown atlas: {atlas}")
+        rois=canonical_rois()
+        masks=(build_routing_mask("core"),build_dynamics_mask("core"))
+        if circuit_mode=="independent":
+            masks=tuple(np.zeros_like(m,dtype=bool) for m in masks)
+        return rois,masks
+    raise ValueError(f"Unsupported atlas/circuit mode: {atlas}/{circuit_mode}")
 
 
-def make_model(arch,seed,n_regions=150):
+def make_model(arch,seed,n_regions=150,circuit_mode="anatomical"):
+    if circuit_mode not in CIRCUIT_MODES or (circuit_mode=="independent" and arch!="persistent"):
+        raise ValueError("Independent control requires static persistent architecture")
     seed_all(seed)
     persistent=arch in ("persistent","gated")
     model=NeurocircuitMechDecomp(n_regions,n_cortical_regions=100,cortical_low_rank_rank=8,
@@ -105,7 +114,29 @@ def make_model(arch,seed,n_regions=150):
         input_coupling="identity" if persistent else ("diagonal" if arch=="v4" else "low_rank"),
         temporal_kernel_size=5 if arch=="v4" else 1,
         modulator_triplets=candidates() if arch=="gated" else None)
+    if circuit_mode=="independent":
+        # Keep the same parameter shapes and initial RNG sequence. Both
+        # cortical factors must be frozen at zero (the low-rank block bypasses
+        # the sparse anatomical dynamics mask).
+        with torch.no_grad():
+            for factor in (model.ssm.cortical_U,model.ssm.cortical_V):
+                factor.zero_();factor.requires_grad_(False)
     return model
+
+
+@torch.no_grad()
+def verify_circuit_mode(model,route,dyn,circuit_mode):
+    if circuit_mode not in CIRCUIT_MODES:
+        raise ValueError("Unknown circuit mode")
+    if circuit_mode=="independent":
+        if route.any() or dyn.any():
+            raise ValueError("Independent control must have empty cross-region masks")
+        A=model.ssm.continuous_matrices(dyn)[0]
+        if torch.count_nonzero(A-torch.diag(A.diagonal())).item():
+            raise ValueError("Independent control has nonzero cross-region dynamics")
+        for factor in (model.ssm.cortical_U,model.ssm.cortical_V):
+            if factor.requires_grad or torch.count_nonzero(factor).item():
+                raise ValueError("Independent control requires frozen zero cortical factors")
 
 
 
@@ -160,7 +191,7 @@ def project_baseline_radius_(model,route,dyn,tr,limit):
 def fit(paths,out,*,arch,mode="neural",steps=120,seed=0,split_seed=0,lr=1e-4,
         map_steps=50,refresh_visits=3,dynamics_weight=.02,estimator="alternating",
         forecast=True,gate_l1=0.,gate_lr=None,max_baseline_radius=None,radius_refresh=10, regularization=.1,
-        atlas="public150",max_frames=0,preconditioner="diagonal"):
+        atlas="public150",max_frames=0,preconditioner="diagonal",circuit_mode="anatomical"):
     if (arch not in ARCHS or mode not in ("bold","neural") or estimator not in ("alternating","coupled","ridge","joint_cg","joint_calibrated","joint_calibrated_em","joint_spectral")
         or min(steps,map_steps,refresh_visits)<1 or lr<=0 or dynamics_weight<0 or gate_l1<0
         or (gate_lr is not None and (gate_lr<=0 or arch!="gated"))
@@ -172,7 +203,9 @@ def fit(paths,out,*,arch,mode="neural",steps=120,seed=0,split_seed=0,lr=1e-4,
     if max_frames<0 or (atlas!="public150" and arch!="persistent"):
         raise ValueError("Non-public150 pilot supports persistent architecture only")
     validate_preconditioner(preconditioner,arch=arch,mode=mode,estimator=estimator)
-    rois,masks=atlas_spec(atlas); ids=[r.roi_id for r in rois]
+    if circuit_mode=="independent" and (atlas!="cbgtc_v1" or arch!="persistent" or mode!="neural"):
+        raise ValueError("Independent control requires static CBGTC neural mode")
+    rois,masks=atlas_spec(atlas,circuit_mode); ids=[r.roi_id for r in rois]
     paths=list(map(Path,paths))
     records,hrs=load_records(paths,mode,ids)
     tr=records[0].tr_seconds
@@ -187,8 +220,9 @@ def fit(paths,out,*,arch,mode="neural",steps=120,seed=0,split_seed=0,lr=1e-4,
     striatum=[i for i,r in enumerate(rois) if r.group=="S"]
     targets=sorted({j for k,i,j in candidates()}) if atlas=="public150" else striatum
     train=[i for i,s in enumerate(splits) if s=="train"]
-    model=make_model(arch,seed,len(ids))
+    model=make_model(arch,seed,len(ids),circuit_mode)
     model.initialize_routing_(route)
+    verify_circuit_mode(model,route,dyn,circuit_mode)
     gate=model.transformer.persistent.modulation if arch=="gated" else None
     if gate_lr is None:
         optimizer=torch.optim.Adam(model.parameters(),lr=lr)
@@ -283,6 +317,7 @@ def fit(paths,out,*,arch,mode="neural",steps=120,seed=0,split_seed=0,lr=1e-4,
         if step==0 or (step+1)%20==0 or step==steps-1:
             print(arch,mode,step+1,steps,history[-1],flush=True)
     model.eval()
+    verify_circuit_mode(model,route,dyn,circuit_mode)
     rows=[]; gate_rows=[]
     stable=None
     with torch.no_grad():
@@ -354,7 +389,7 @@ def fit(paths,out,*,arch,mode="neural",steps=120,seed=0,split_seed=0,lr=1e-4,
                     m[k]=float(v)
         rows.append(m);_write_csv(out/"metrics.csv",rows)
     _write_csv(out/"gates.csv",gate_rows)
-    cfg=dict(atlas=atlas,max_frames=max_frames,architecture=arch,mode=mode,steps=steps,seed=seed,split_seed=split_seed,lr=lr,
+    cfg=dict(atlas=atlas,max_frames=max_frames,architecture=arch,mode=mode,circuit_mode=circuit_mode,steps=steps,seed=seed,split_seed=split_seed,lr=lr,
              map_steps=map_steps,refresh_visits=refresh_visits,dynamics_weight=dynamics_weight,
              estimator=estimator,regularization=regularization,preconditioner=preconditioner,solver_history=solver_history,gate_l1=gate_l1,gate_lr=gate_lr,forecast=forecast,baseline_companion_radius=stable,
              radius_limit=max_baseline_radius,radius_history=radius_history,
@@ -388,6 +423,7 @@ def main():
     p.add_argument("--estimator",choices=("alternating","coupled","ridge","joint_cg","joint_calibrated","joint_calibrated_em","joint_spectral"),default="alternating")
     p.add_argument("--regularization",type=float,default=.1)
     p.add_argument("--preconditioner",choices=CG_PRECONDITIONERS,default="diagonal")
+    p.add_argument("--circuit-mode",choices=CIRCUIT_MODES,default="anatomical")
     p.add_argument("--no-forecast",action="store_true")
     p.add_argument("--threads",type=int,default=1)
     a=p.parse_args();torch.set_num_threads(a.threads)
@@ -395,6 +431,6 @@ def main():
         steps=a.steps,seed=a.seed,split_seed=a.split_seed,lr=a.lr,map_steps=a.map_steps,
         refresh_visits=a.refresh_visits,dynamics_weight=a.dynamics_weight,
         estimator=a.estimator,forecast=not a.no_forecast,gate_l1=a.gate_l1,gate_lr=a.gate_lr,
-        max_baseline_radius=a.max_baseline_radius,radius_refresh=a.radius_refresh,regularization=a.regularization,atlas=a.atlas,max_frames=a.max_frames,preconditioner=a.preconditioner)
+        max_baseline_radius=a.max_baseline_radius,radius_refresh=a.radius_refresh,regularization=a.regularization,atlas=a.atlas,max_frames=a.max_frames,preconditioner=a.preconditioner,circuit_mode=a.circuit_mode)
 
 if __name__=="__main__":main()

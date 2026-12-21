@@ -19,7 +19,7 @@ from neurocircuit.inference.noise_calibration import calibrate_spectra
 from neurocircuit.inference.regularized_hrf import infer_joint_cg
 from neurocircuit.scripts.benchmark_empirical import (
     atlas_spec,fit,load_records,make_model,_norm,_np,_write_csv,_mse,
-    project_baseline_radius_,baseline_companion_radius)
+    project_baseline_radius_,baseline_companion_radius,CIRCUIT_MODES,verify_circuit_mode)
 from neurocircuit.scripts.hcpya_manifest import read_manifest
 from neurocircuit.scripts.hcpya_tom_manifest import SOURCE as TOM_SOURCE
 from neurocircuit.training.losses import latent_dynamics_loss
@@ -89,14 +89,16 @@ def repeat(checkpoint,out,*,steps=80,lr=1e-4,map_steps=100,refresh=10,forecast_f
         raise ValueError("Expected 164-region persistent checkpoint")
     ids=cfg["roi_ids"];mode=cfg["mode"]
     preconditioner=checkpoint_preconditioner(cfg)
+    circuit_mode=cfg.get("circuit_mode","anatomical")
     paths=list(map(Path,cfg["paths"]));records,hrs=load_records(paths,mode,ids)
     splits=cfg["splits"];tr=records[0].tr_seconds
     route,dyn=map(torch.tensor,(ck["routing_mask"],ck["dynamics_mask"]))
-    rois,masks=atlas_spec("cbgtc_v1")
+    rois,masks=atlas_spec("cbgtc_v1",circuit_mode)
     if [r.roi_id for r in rois]!=ids or not all(np.array_equal(a,b) for a,b in zip(masks,(route,dyn))):
         raise ValueError("Checkpoint schema/mask mismatch")
     st=[i for i,r in enumerate(rois) if r.group=="S"]
-    group=make_model("persistent",cfg["seed"],len(ids));group.load_state_dict(ck["model_state_dict"]);group.eval()
+    group=make_model("persistent",cfg["seed"],len(ids),circuit_mode);group.load_state_dict(ck["model_state_dict"]);group.eval()
+    verify_circuit_mode(group,route,dyn,circuit_mode)
     kw=dict(tr_seconds=tr,max_lag_seconds=6.,dynamics_mask=dyn)
     burn=max(4,int(np.ceil(6/tr)))
     windows=[contiguous_window(r,cfg["max_frames"],max(48,burn+10)) for r in records]
@@ -114,7 +116,8 @@ def repeat(checkpoint,out,*,steps=80,lr=1e-4,map_steps=100,refresh=10,forecast_f
     rm=_np(route).astype(bool)
     # A is [target,source], unlike the graph's [source,target] convention.
     dm=_np(dyn).T.astype(bool)
-    dm[:100,:100]=True  # includes low-rank cortical background
+    if circuit_mode=="anatomical":
+        dm[:100,:100]=True  # includes low-rank cortical background
     np.fill_diagonal(dm,True)
     anchors=group.transformer.persistent.anchor_lag_seconds
     def features(model):
@@ -178,6 +181,7 @@ def repeat(checkpoint,out,*,steps=80,lr=1e-4,map_steps=100,refresh=10,forecast_f
                     if (step+1)%20==0 or step==steps-1:
                         project_baseline_radius_(model,route,dyn,tr,cfg["radius_limit"] or .98)
                 model.eval()
+                verify_circuit_mode(model,route,dyn,circuit_mode)
                 feature=features(model)
                 feature["fc"]=np.mean([np.corrcoef(_np(data[i][0]))[ri,ci] for i in src],axis=0)
                 h=None
@@ -235,7 +239,7 @@ def repeat(checkpoint,out,*,steps=80,lr=1e-4,map_steps=100,refresh=10,forecast_f
             np.savez_compressed(out/f"{split}_{name}_icc.npz",icc=icc,valid=valid)
     _write_csv(out/"reliability.csv",reliability)
     (out/"config.json").write_text(json.dumps(dict(checkpoint=str(checkpoint),mode=mode,steps=steps,
-        lr=lr,map_steps=map_steps,refresh=refresh,forecast_frames=forecast_frames,preconditioner=preconditioner,
+        lr=lr,map_steps=map_steps,refresh=refresh,forecast_frames=forecast_frames,preconditioner=preconditioner,circuit_mode=circuit_mode,
         split_scope="subject_only",hrf_transfer="source_session_to_target",roi_ids=ids),indent=2)+"\n")
 
 
@@ -275,6 +279,7 @@ def main():
     g.add_argument("--map-steps",type=int,default=100);g.add_argument("--threads",type=int,default=2)
     g.add_argument("--preconditioner",choices=CG_PRECONDITIONERS,default="diagonal",
                    help="Static neural joint CG solver; recorded in checkpoint for repeat")
+    g.add_argument("--circuit-mode",choices=CIRCUIT_MODES,default="anatomical")
     r=sub.add_parser("repeat");r.add_argument("--checkpoint",required=True);r.add_argument("--out-dir",required=True)
     r.add_argument("--steps",type=int,default=80);r.add_argument("--map-steps",type=int,default=100)
     r.add_argument("--forecast-frames",type=int,default=16);r.add_argument("--threads",type=int,default=2)
@@ -288,7 +293,7 @@ def main():
         fit(paths,a.out_dir,arch="persistent",mode=a.mode,steps=a.steps,max_frames=a.max_frames,
             atlas="cbgtc_v1",estimator="joint_calibrated" if a.mode=="neural" else "joint_cg",
             map_steps=a.map_steps,max_baseline_radius=.98,radius_refresh=20,forecast=False,
-            preconditioner=a.preconditioner)
+            preconditioner=a.preconditioner,circuit_mode=a.circuit_mode)
     else:repeat(a.checkpoint,a.out_dir,steps=a.steps,map_steps=a.map_steps,forecast_frames=a.forecast_frames)
 
 if __name__=="__main__":main()
