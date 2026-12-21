@@ -40,3 +40,42 @@ converged solution. If this succeeds, repeat diagnostics at the intended
 400-frame window before promoting a preconditioner to group/adaptation
 training. Passing the numerical check does not validate the fitted HRFs,
 anatomy, mechanistic identifiability, or individual predictions.
+
+## Matched solver-corrected training pilot
+
+Once the fixed-checkpoint diagnostic succeeds at short and 400-frame
+windows, the static persistent neural pipeline supports the explicit
+`temporal_block` preconditioner. It is used for group training,
+individual adaptation and prefix forecasts. The checkpoint records the
+choice; the repeat command inherits it (old checkpoints retain diagonal).
+For block solves the fit stops if any MAP or requested posterior solve is
+missing diagnostics or has not met the true residual tolerance of 1e-5.
+No automatic fallback, tolerance relaxation or changes to the objective.
+The diagonal default and BOLD pipeline are preserved.
+
+Use the same QC-passing four-subject manifest and original training
+settings first, so differences are not confounded by longer records or
+more optimization. From the inner codebase on an interactive compute node:
+
+```bash
+bash scripts/slurm_hcpya_fit.sh "$PROJECT" \
+  "$PROJECT/tom_pilot_v2/smoke_qc.tsv" \
+  "$PROJECT/results/tom_smoke_qc_neural_block" \
+  neural 12 4 20 160 "$PROJECT/prepared_tom" temporal_block
+```
+
+The final argument is optional and defaults to `diagonal`. The 20 MAP
+steps imply a maximum of 40 CG iterations per solve. The wrapper can
+also be submitted through SLURM. Use a new result directory for each run;
+if strict convergence stops a fit, inspect the error and independently
+diagnose the iteration budget before restarting in a different directory.
+After the matched comparison passes, evaluate both BOLD and block-neural
+fits with 400 frames and identical split, window and training settings.
+
+Check both `group/config.json` (solver history and selected preconditioner)
+and `repeat/config.json`, `repeat/profiles.csv`, and `repeat/forecast.csv`
+(adaptation and forecast convergence, prediction errors). The current four-subject
+pilot is an execution check; previously viewed held-out results are not a fresh
+confirmatory test. Do not tune on them. Use an independent, family-aware
+validation/test partition for scientific claims. No participant-level data,
+checkpoints or profiles should be uploaded to GitHub.

@@ -20,6 +20,7 @@ from neurocircuit.inference.noise_calibration import calibrate_spectra,bounded_v
 from neurocircuit.models.model import NeurocircuitMechDecomp
 from neurocircuit.training.losses import latent_dynamics_loss
 from neurocircuit.utils.seed import seed_all
+from neurocircuit.utils.solver_policy import CG_PRECONDITIONERS, validate_preconditioner, solve_cg
 
 ARCHS=("v3.5","v4","persistent","gated")
 
@@ -159,7 +160,7 @@ def project_baseline_radius_(model,route,dyn,tr,limit):
 def fit(paths,out,*,arch,mode="neural",steps=120,seed=0,split_seed=0,lr=1e-4,
         map_steps=50,refresh_visits=3,dynamics_weight=.02,estimator="alternating",
         forecast=True,gate_l1=0.,gate_lr=None,max_baseline_radius=None,radius_refresh=10, regularization=.1,
-        atlas="public150",max_frames=0):
+        atlas="public150",max_frames=0,preconditioner="diagonal"):
     if (arch not in ARCHS or mode not in ("bold","neural") or estimator not in ("alternating","coupled","ridge","joint_cg","joint_calibrated","joint_calibrated_em","joint_spectral")
         or min(steps,map_steps,refresh_visits)<1 or lr<=0 or dynamics_weight<0 or gate_l1<0
         or (gate_lr is not None and (gate_lr<=0 or arch!="gated"))
@@ -170,6 +171,7 @@ def fit(paths,out,*,arch,mode="neural",steps=120,seed=0,split_seed=0,lr=1e-4,
         raise ValueError("Coupled inference is restricted to persistent architectures here")
     if max_frames<0 or (atlas!="public150" and arch!="persistent"):
         raise ValueError("Non-public150 pilot supports persistent architecture only")
+    validate_preconditioner(preconditioner,arch=arch,mode=mode,estimator=estimator)
     rois,masks=atlas_spec(atlas); ids=[r.roi_id for r in rois]
     paths=list(map(Path,paths))
     records,hrs=load_records(paths,mode,ids)
@@ -223,12 +225,14 @@ def fit(paths,out,*,arch,mode="neural",steps=120,seed=0,split_seed=0,lr=1e-4,
         if estimator=="ridge":
             est=infer_ridge(model,z,route,regularization=regularization,**ek)
         elif calibrated:
-            est=infer_joint_cg(model,z,route,n_steps=2*map_steps,regularization=regularization,
+            est=solve_cg(infer_joint_cg,model,z,route,n_steps=2*map_steps,regularization=regularization,
+                preconditioner=preconditioner,context=f"group run index {i}",
                 observation_var=noise_r,process_var=noise_q,posterior_draws=2 if samples else 0,
                 antithetic=True,**ek)
             solver_history.extend(est["history"]+est.get("posterior_history",[]))
         elif estimator=="joint_cg":
-            est=infer_joint_cg(model,z,route,n_steps=2*map_steps,regularization=regularization,**ek)
+            est=solve_cg(infer_joint_cg,model,z,route,n_steps=2*map_steps,regularization=regularization,
+                preconditioner=preconditioner,context=f"group run index {i}",**ek)
             solver_history.extend(est["history"])
         elif estimator=="coupled":
             est=infer_latent_states_coupled(model,z,route,n_steps=2*map_steps,**ek)
@@ -273,8 +277,8 @@ def fit(paths,out,*,arch,mode="neural",steps=120,seed=0,split_seed=0,lr=1e-4,
         v.backward();torch.nn.utils.clip_grad_norm_(model.parameters(),1.)
         optimizer.step();model.project_routing_()
         if max_baseline_radius is not None and ((step+1)%radius_refresh==0 or step==steps-1):
-            radius,scale=project_baseline_radius_(model,route,dyn,tr,max_baseline_radius)
-            radius_history.append(dict(step=step+1,radius=radius,scale=scale))
+            radius,radius_scale=project_baseline_radius_(model,route,dyn,tr,max_baseline_radius)
+            radius_history.append(dict(step=step+1,radius=radius,scale=radius_scale))
         history.append(float(v.detach()))
         if step==0 or (step+1)%20==0 or step==steps-1:
             print(arch,mode,step+1,steps,history[-1],flush=True)
@@ -352,7 +356,7 @@ def fit(paths,out,*,arch,mode="neural",steps=120,seed=0,split_seed=0,lr=1e-4,
     _write_csv(out/"gates.csv",gate_rows)
     cfg=dict(atlas=atlas,max_frames=max_frames,architecture=arch,mode=mode,steps=steps,seed=seed,split_seed=split_seed,lr=lr,
              map_steps=map_steps,refresh_visits=refresh_visits,dynamics_weight=dynamics_weight,
-             estimator=estimator,regularization=regularization,solver_history=solver_history,gate_l1=gate_l1,gate_lr=gate_lr,forecast=forecast,baseline_companion_radius=stable,
+             estimator=estimator,regularization=regularization,preconditioner=preconditioner,solver_history=solver_history,gate_l1=gate_l1,gate_lr=gate_lr,forecast=forecast,baseline_companion_radius=stable,
              radius_limit=max_baseline_radius,radius_history=radius_history,
              paths=[str(p) for p in paths],splits=splits,roi_ids=ids,training_loss=history)
     if calibrated:
@@ -383,6 +387,7 @@ def main():
     p.add_argument("--radius-refresh",type=int,default=10)
     p.add_argument("--estimator",choices=("alternating","coupled","ridge","joint_cg","joint_calibrated","joint_calibrated_em","joint_spectral"),default="alternating")
     p.add_argument("--regularization",type=float,default=.1)
+    p.add_argument("--preconditioner",choices=CG_PRECONDITIONERS,default="diagonal")
     p.add_argument("--no-forecast",action="store_true")
     p.add_argument("--threads",type=int,default=1)
     a=p.parse_args();torch.set_num_threads(a.threads)
@@ -390,6 +395,6 @@ def main():
         steps=a.steps,seed=a.seed,split_seed=a.split_seed,lr=a.lr,map_steps=a.map_steps,
         refresh_visits=a.refresh_visits,dynamics_weight=a.dynamics_weight,
         estimator=a.estimator,forecast=not a.no_forecast,gate_l1=a.gate_l1,gate_lr=a.gate_lr,
-        max_baseline_radius=a.max_baseline_radius,radius_refresh=a.radius_refresh,regularization=a.regularization,atlas=a.atlas,max_frames=a.max_frames)
+        max_baseline_radius=a.max_baseline_radius,radius_refresh=a.radius_refresh,regularization=a.regularization,atlas=a.atlas,max_frames=a.max_frames,preconditioner=a.preconditioner)
 
 if __name__=="__main__":main()

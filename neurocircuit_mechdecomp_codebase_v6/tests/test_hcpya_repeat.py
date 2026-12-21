@@ -173,3 +173,18 @@ def test_precleaned_environment_does_not_check_rapidtide(monkeypatch):
     monkeypatch.setattr(env,"_check_cli",lambda name:seen.append(name))
     monkeypatch.setattr(sys,"argv",["check_environment","--profile","precleaned"])
     assert env.main()==0 and seen==["rshrf"]
+
+
+def test_group_cli_passes_preconditioner(monkeypatch, tmp_path):
+    import sys
+    from neurocircuit.scripts import benchmark_hcpya_repeat as script
+    calls = []
+    monkeypatch.setattr(script, "manifest_paths", lambda *a: [])
+    monkeypatch.setattr(script, "fit", lambda *a, **kw: calls.append(kw))
+    monkeypatch.setattr(sys, "argv", ["hcpya_repeat", "group", "--manifest", "smoke.tsv",
+        "--prepared", str(tmp_path), "--out-dir", str(tmp_path/"out"), "--mode", "neural",
+        "--preconditioner", "temporal_block", "--map-steps", "20"])
+    script.main()
+    assert calls[0]["preconditioner"] == "temporal_block"
+    assert calls[0]["estimator"] == "joint_calibrated"
+    assert calls[0]["map_steps"] == 20
