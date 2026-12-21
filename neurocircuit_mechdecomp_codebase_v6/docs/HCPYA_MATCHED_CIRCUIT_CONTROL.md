@@ -59,3 +59,16 @@ validate pathway lags or separate biological input gain from efficacy.
 Degree-matched shuffled anatomy, stronger statistical BOLD comparators,
 forecast horizons beyond the HRF memory, and independent family-aware
 validation remain important. Keep participant-level results on the cluster.
+
+### Strict residual replacement after numerical stopping failures
+
+The temporal block solver now recomputes the true normal-equation residual
+whenever recursive CG claims convergence. If the true residual exceeds
+the original tolerance, it restarts the conjugate search from that residual
+using the remaining iteration budget. This corrects premature stopping from
+finite-precision residual drift. The objective, uncertainty draws,
+preconditioner, tolerance and total iteration cap are unchanged.
+The diagnostic history records `residual_restarts`. A solve that cannot
+reach tolerance within the original budget still fails closed. Restart the
+interrupted fit in a fresh results directory; there is no incomplete
+checkpoint to resume from the failed group run. Do not delete prior results.

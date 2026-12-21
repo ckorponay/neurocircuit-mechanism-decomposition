@@ -110,3 +110,31 @@ def test_temporal_block_exact_for_uncoupled_parcels():
          preconditioner="temporal_block",n_steps=5,tol=1e-9)
     assert res["history"][-1]["converged"]
     assert res["history"][-1]["iterations"]==1
+
+
+def test_cg_restarts_when_recursive_residual_prematurely_passes():
+    """SPD float32 example exhibiting cancellation in the true residual."""
+    from neurocircuit.inference.regularized_hrf import _cg
+    b=torch.tensor([[[.6653,-.5693]]],dtype=torch.float32)
+    # Explicit elementwise operations avoid BLAS-dependent rounding.
+    def matvec(v):
+        return torch.stack((v[...,0]+.99*v[...,1],
+                            .99*v[...,0]+v[...,1]),dim=-1)
+    tol=1e-5
+    x,short=_cg(matvec,b,torch.zeros_like(b),torch.ones_like(b),2,tol)
+    assert not short["converged"] and short["relative_residual"]>tol
+    x,info=_cg(matvec,b,torch.zeros_like(b),torch.ones_like(b),40,tol)
+    assert info["converged"] and info["residual_restarts"]>=1
+    assert 2<info["iterations"]<=40
+    measured=float((b-matvec(x)).norm()/b.norm())
+    assert measured<=tol
+    np.testing.assert_allclose(info["relative_residual"],measured,rtol=1e-6)
+
+
+def test_cg_honors_exhausted_budget():
+    from neurocircuit.inference.regularized_hrf import _cg
+    b=torch.tensor([[[1.,2.,3.]]],dtype=torch.float64)
+    weights=torch.tensor([1.,4.,9.],dtype=b.dtype)
+    _,info=_cg(lambda x:x*weights,b,torch.zeros_like(b),
+               torch.ones_like(b),1,1e-12)
+    assert info["iterations"]==1 and not info["converged"]

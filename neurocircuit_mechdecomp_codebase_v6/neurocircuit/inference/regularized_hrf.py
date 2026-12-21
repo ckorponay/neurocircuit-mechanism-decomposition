@@ -120,19 +120,37 @@ def _cg(matvec, b, x, diagonal, steps, tol):
     inner=lambda a,b:(a*b).sum((1,2),keepdim=True)
     rz=inner(r,z)
     bn=inner(b,b).sqrt().clamp_min(1e-12)
+    relative=lambda v:float((inner(v,v).sqrt()/bn).max())
+    restarts=0
     for i in range(steps):
         ap=matvec(p)
         alpha=rz/inner(p,ap).clamp_min(1e-30)
         x=x+alpha*p
         r=r-alpha*ap
-        if float((inner(r,r).sqrt()/bn).max())<=tol:break
+        if relative(r)<=tol:
+            # Recursive CG residuals drift in finite precision, especially
+            # in the calibrated HRF inverse problem. Certify stopping against
+            # the actual normal operator, not the recursively updated r.
+            true_r=b-matvec(x)
+            rel=relative(true_r)
+            if rel<=tol:
+                return x,dict(iterations=i+1,relative_residual=rel,
+                              converged=True,residual_restarts=restarts)
+            # Restart the conjugate search from the recomputed residual.
+            # Keep the original tolerance and total iteration budget.
+            if i+1<steps:
+                r=true_r;z=apply(r);p=z.clone();rz=inner(r,z)
+                restarts+=1
+                continue
+            break
         z=apply(r)
         new=inner(r,z)
         p=z+(new/rz.clamp_min(1e-30))*p
         rz=new
-    # Recompute the actual residual rather than rely on recursively updated r.
-    rel=float((inner(b-matvec(x),b-matvec(x)).sqrt()/bn).max())
-    return x,dict(iterations=i+1,relative_residual=rel,converged=rel<=tol)
+    # Certify even if the recursive criterion never triggered.
+    rel=relative(b-matvec(x))
+    return x,dict(iterations=i+1,relative_residual=rel,converged=rel<=tol,
+                  residual_restarts=restarts)
 
 
 def _temporal_block_preconditioner(h, ad, bd, c, obs_weight, lam, l2_weight, t):
