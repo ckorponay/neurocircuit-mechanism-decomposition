@@ -16,6 +16,7 @@ import torch
 
 from neurocircuit.data.public import contiguous_window,load_run
 from neurocircuit.inference.noise_calibration import calibrate_spectra
+from neurocircuit.receiver import FAMILIES, StriatalReceiver, cross_session_error
 from neurocircuit.inference.regularized_hrf import infer_joint_cg
 from neurocircuit.scripts.benchmark_empirical import (
     atlas_spec,fit,load_records,make_model,_norm,_np,_write_csv,_mse,
@@ -81,7 +82,20 @@ def icc_absolute(left,right):
     return np.divide(msr-mse,den,out=np.full_like(den,np.nan),where=den>1e-15)
 
 
-def repeat(checkpoint,out,*,steps=80,lr=1e-4,map_steps=100,refresh=10,forecast_frames=16):
+@torch.no_grad()
+def receiver_model(group, receiver, gain, route, dyn, tr, limit):
+    """Intervene only on the group kernel. Preserve all delays and A."""
+    model = copy.deepcopy(group)
+    coeff = model.transformer.persistent.coefficients
+    coeff.mul_(coeff.new_tensor(receiver.multipliers(gain))[..., None])
+    radius = baseline_companion_radius(model, route, dyn, tr)
+    if not np.isfinite(radius) or radius > limit + 1e-5:
+        raise RuntimeError("Receiver intervention failed radius check, refusing global rescaling")
+    return model
+
+
+def repeat(checkpoint,out,*,steps=80,lr=1e-4,map_steps=100,refresh=10,forecast_frames=16,
+           receiver_penalty=None):
     if min(steps,map_steps,refresh,forecast_frames)<1 or lr<=0:raise ValueError("Invalid repeat settings")
     # Only load checkpoints created by the trusted local group fit.
     ck=torch.load(checkpoint,map_location="cpu",weights_only=False);cfg=ck["config"]
@@ -128,6 +142,12 @@ def repeat(checkpoint,out,*,steps=80,lr=1e-4,map_steps=100,refresh=10,forecast_f
         lag=np.divide((c*_np(anchors)).sum(-1),mass,out=np.full_like(mass,np.nan),where=mass>1e-8)
         return dict(kernel=c[rm].reshape(-1),mass=mass[rm],lag=lag[rm],recurrent=a[dm])
     base=features(group)
+    receiver = None
+    if receiver_penalty is not None:
+        if mode != "neural" or circuit_mode != "anatomical" or not 0 <= receiver_penalty < 1:
+            raise ValueError("Receiver requires anatomical neural fit and penalty in [0,1)")
+        receiver = StriatalReceiver(rois, rm, base["mass"], receiver_penalty)
+        base["receiver_log_gain"] = np.zeros(len(st))
     base["fc"]=np.mean([np.corrcoef(_np(data[i][0]))[ri,ci] for i in train],axis=0)
     if noise:
         base["hrf"]=_np(torch.stack([hrs[i] for i in train]).mean(0)).reshape(-1)
@@ -145,9 +165,14 @@ def repeat(checkpoint,out,*,steps=80,lr=1e-4,map_steps=100,refresh=10,forecast_f
     np.savez_compressed(out/"feature_index.npz",roi_ids=ids,route_source=rs,route_target=rt,
                         recurrent_source=asrc,recurrent_target=at,fc_i=ri,fc_j=ci,
                         lag_anchor_seconds=_np(anchors))
+    if receiver is not None:
+        np.savez_compressed(out/"receiver_index.npz", roi_ids=ids, families=FAMILIES,
+                            sources=receiver.sources, targets=receiver.targets,
+                            source_family=receiver.families, reference_mass=receiver.reference)
     subjects={s:sorted({r.subject_id for r,t in zip(records,splits) if t==s})
               for s in ("validation","test")}
     forecast=[];reliability=[];profile=[]
+    transfer=[]
     for split,ss in subjects.items():
         fs={}
         for sid in ss:
@@ -155,6 +180,7 @@ def repeat(checkpoint,out,*,steps=80,lr=1e-4,map_steps=100,refresh=10,forecast_f
                 if t==split and r.subject_id==sid and r.visit_id==d] for d in ("REST1","REST2")}
             if any(len(v)!=2 for v in days.values()):
                 raise ValueError("Expected two runs per session for each held-out subject")
+            factors = {}
             for day,src in days.items():
                 target=days["REST2" if day=="REST1" else "REST1"]
                 model=copy.deepcopy(group)
@@ -194,6 +220,16 @@ def repeat(checkpoint,out,*,steps=80,lr=1e-4,map_steps=100,refresh=10,forecast_f
                     feature["hrf"]=_np(h).reshape(-1)
                     feature["process_var"]=cal.process_var
                     feature["observation_var"]=cal.observation_var
+                models = [("group", group), ("individual", model)]
+                if receiver is not None:
+                    factors[day] = receiver.fit(feature["mass"])
+                    gain = factors[day]["receiver_log_gain"]
+                    if not np.isfinite(gain).any():
+                        raise ValueError("No supported receiver targets")
+                    feature["receiver_log_gain"] = gain
+                    np.savez_compressed(out/f"{sid}_{day}_receiver.npz", **factors[day])
+                    models.append(("receiver", receiver_model(
+                        group, receiver, gain, route, dyn, tr, cfg["radius_limit"] or .98)))
                 fs[sid,day]=feature
                 np.savez_compressed(out/f"{sid}_{day}.npz",**feature)
                 profile.append(dict(split=split,subject=sid,source_session=day,
@@ -211,7 +247,7 @@ def repeat(checkpoint,out,*,steps=80,lr=1e-4,map_steps=100,refresh=10,forecast_f
                                  anchor=anchor,horizon_seconds=tr*forecast_frames,
                                  persistence_mse=_mse(prev.expand_as(y),y),ar_mse=_mse(ap,y),
                                  striatum_ar_mse=_mse(ap[:,st],y[:,st]))
-                        for name,m in (("group",group),("individual",model)):
+                        for name,m in models:
                             xp,est=infer(m,z[...,:anchor],h)
                             if est:
                                 row[name+"_solver_converged"]=all(v["converged"] for v in est["history"])
@@ -224,6 +260,9 @@ def repeat(checkpoint,out,*,steps=80,lr=1e-4,map_steps=100,refresh=10,forecast_f
                             row["striatum_"+name+"_mse"]=_mse(pred[:,st],y[:,st])
                         forecast.append(row)
                 print(split,sid,day,"complete",flush=True)
+            if receiver is not None:
+                for score in cross_session_error(factors["REST1"], factors["REST2"]):
+                    transfer.append(dict(split=split, **score))
             _write_csv(out/"forecast.csv",forecast);_write_csv(out/"profiles.csv",profile)
         for name in next(iter(fs.values())) if fs else []:
             L,R=[np.stack([fs[s,d][name] for s in ss]) for d in ("REST1","REST2")]
@@ -237,10 +276,20 @@ def repeat(checkpoint,out,*,steps=80,lr=1e-4,map_steps=100,refresh=10,forecast_f
             reliability.append(dict(split=split,feature=name,features_retained=L.shape[1],features_total=len(valid),
                 median_icc=float(np.nanmedian(icc)) if np.isfinite(icc).any() else None,**corr))
             np.savez_compressed(out/f"{split}_{name}_icc.npz",icc=icc,valid=valid)
+    if receiver is not None:
+        summary = []
+        for split in subjects:
+            for family in FAMILIES:
+                scores = [v for v in transfer if v["split"]==split and v["family"]==family]
+                summary.append(dict(split=split, family=family, n_subjects=len(scores),
+                    target_pairs=sum(v["target_pairs"] for v in scores),
+                    **{k:float(np.mean([v[k] for v in scores])) if scores else None
+                       for k in ("neutral_mae","receiver_mae")}))
+        _write_csv(out/"receiver_transfer.csv",summary)
     _write_csv(out/"reliability.csv",reliability)
     (out/"config.json").write_text(json.dumps(dict(checkpoint=str(checkpoint),mode=mode,steps=steps,
         lr=lr,map_steps=map_steps,refresh=refresh,forecast_frames=forecast_frames,preconditioner=preconditioner,circuit_mode=circuit_mode,
-        split_scope="subject_only",hrf_transfer="source_session_to_target",roi_ids=ids),indent=2)+"\n")
+        receiver_penalty=receiver_penalty, split_scope="subject_only",hrf_transfer="source_session_to_target",roi_ids=ids),indent=2)+"\n")
 
 
 def summarize(repeat_dir):
@@ -249,6 +298,8 @@ def summarize(repeat_dir):
     with (root/"forecast.csv").open() as f:rows=list(csv.DictReader(f))
     metrics=("group_mse","individual_mse","ar_mse","persistence_mse",
              "striatum_group_mse","striatum_individual_mse","striatum_ar_mse")
+    if rows and "receiver_mse" in rows[0]:
+        metrics += ("receiver_mse", "striatum_receiver_mse")
     output={}
     for split in ("validation","test"):
         by_sid={}
@@ -283,6 +334,8 @@ def main():
     r=sub.add_parser("repeat");r.add_argument("--checkpoint",required=True);r.add_argument("--out-dir",required=True)
     r.add_argument("--steps",type=int,default=80);r.add_argument("--map-steps",type=int,default=100)
     r.add_argument("--forecast-frames",type=int,default=16);r.add_argument("--threads",type=int,default=2)
+    r.add_argument("--receiver-penalty", type=float, default=None,
+                   help="Opt in to shared striatal gain and receiver-only forecast, e.g. 0.15")
     z=sub.add_parser("summarize");z.add_argument("--repeat-dir",required=True)
     a=p.parse_args()
     if a.command=="summarize":
@@ -294,6 +347,7 @@ def main():
             atlas="cbgtc_v1",estimator="joint_calibrated" if a.mode=="neural" else "joint_cg",
             map_steps=a.map_steps,max_baseline_radius=.98,radius_refresh=20,forecast=False,
             preconditioner=a.preconditioner,circuit_mode=a.circuit_mode)
-    else:repeat(a.checkpoint,a.out_dir,steps=a.steps,map_steps=a.map_steps,forecast_frames=a.forecast_frames)
+    else:repeat(a.checkpoint,a.out_dir,steps=a.steps,map_steps=a.map_steps,forecast_frames=a.forecast_frames,
+                receiver_penalty=a.receiver_penalty)
 
 if __name__=="__main__":main()
