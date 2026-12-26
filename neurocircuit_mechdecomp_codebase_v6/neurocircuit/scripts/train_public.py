@@ -26,7 +26,7 @@ def atlas_graph(name):
 def fit_public(paths,out,*,atlas="public150",mode="bold",epochs=2,seed=0,
                max_frames=128,max_lag_seconds=6.,map_steps=25,outer_steps=2,
                d_model=24,interaction_dim=8,device="cpu",architecture="v3.5",
-               temporal_kernel_size=5):
+               temporal_kernel_size=5,drop_initial_frames=0):
     if architecture not in ("v3.5","v4") or temporal_kernel_size < 1:
         raise ValueError("Invalid architecture or temporal kernel")
     v4=architecture=="v4"
@@ -35,6 +35,8 @@ def fit_public(paths,out,*,atlas="public150",mode="bold",epochs=2,seed=0,
         return max(int(np.ceil(max_lag_seconds/r.tr_seconds)),kernel-1)
     if mode not in ("bold","neural") or epochs<1 or map_steps<1 or outer_steps<1:
         raise ValueError("Invalid run configuration")
+    if drop_initial_frames<0:
+        raise ValueError("drop_initial_frames must be >= 0")
     seed_all(seed)
     ids,routing,dynamics=atlas_graph(atlas)
     paths=list(map(Path,paths))
@@ -45,7 +47,8 @@ def fit_public(paths,out,*,atlas="public150",mode="bold",epochs=2,seed=0,
         r.validate(ids)
     splits=subject_split(records,seed=seed)
     min_len=lambda r: max(24,history_burn(r)+3)
-    windows=[contiguous_window(r,max_frames,min_len(r)) for r in records]
+    windows=[contiguous_window(r,max_frames,min_len(r),
+                               drop_initial=drop_initial_frames) for r in records]
     # Entire selected run/segment is standardized for offline retrospective modeling;
     # this is not claimed to be a real-time forecasting evaluation.
     data=[]
@@ -164,7 +167,8 @@ def fit_public(paths,out,*,atlas="public150",mode="bold",epochs=2,seed=0,
     config=dict(atlas=atlas,mode=mode,epochs=epochs,seed=seed,max_frames=max_frames,
                 max_lag_seconds=max_lag_seconds,d_model=d_model,interaction_dim=interaction_dim,
                 map_steps=map_steps,outer_steps=outer_steps,architecture=architecture,
-                temporal_kernel_size=kernel,input_coupling="diagonal" if v4 else "low_rank")
+                temporal_kernel_size=kernel,input_coupling="diagonal" if v4 else "low_rank",
+                drop_initial_frames=drop_initial_frames)
     torch.save({"model_state_dict":model.state_dict(),"config":config,"roi_ids":ids,
                 "routing_mask":routing,"dynamics_mask":dynamics},out/"model.pt")
     report={"mode":mode,"interpretation":("Offline BOLD one-step prediction; not inferred neural signals"
@@ -184,6 +188,10 @@ def main():
     p.add_argument("--temporal-kernel-size",type=int,default=5)
     p.add_argument("--epochs",type=int,default=2)
     p.add_argument("--max-frames",type=int,default=128)
+    p.add_argument("--drop-initial-frames",type=int,default=0,
+        help="Discard this many leading frames per run (non-steady-state/T1 "
+             "equilibration volumes) before windowing and per-run rescaling. "
+             "Leading frames only, so the retained segment stays regularly sampled.")
     p.add_argument("--max-lag-seconds",type=float,default=6.)
     p.add_argument("--map-steps",type=int,default=25)
     p.add_argument("--outer-steps",type=int,default=2)
@@ -195,7 +203,8 @@ def main():
     fit_public(sorted(Path(a.runs).glob("*.npz")),a.out_dir,atlas=a.atlas,mode=a.mode,
          epochs=a.epochs,seed=a.seed,max_frames=a.max_frames,max_lag_seconds=a.max_lag_seconds,
          map_steps=a.map_steps,outer_steps=a.outer_steps,device=a.device,
-         architecture=a.architecture,temporal_kernel_size=a.temporal_kernel_size)
+         architecture=a.architecture,temporal_kernel_size=a.temporal_kernel_size,
+         drop_initial_frames=a.drop_initial_frames)
 
 if __name__=="__main__":
     main()

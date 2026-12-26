@@ -50,6 +50,62 @@ def test_splits_and_contiguous(tmp_path):
     assert np.array_equal(load_run(p).valid_mask,r.valid_mask)
 
 
+def test_drop_initial_frames():
+    """Leading non-steady-state volumes can be excluded without scrubbing."""
+    rec=records()[0]
+    # Default is unchanged behaviour: the window still starts at frame 0.
+    assert contiguous_window(rec,10,5)==slice(0,10)
+    assert contiguous_window(rec,10,5,drop_initial=0)==slice(0,10)
+    # Dropping leading frames shifts the window start, keeping max_frames length.
+    assert contiguous_window(rec,10,5,drop_initial=1)==slice(1,11)
+    assert contiguous_window(rec,10,5,drop_initial=5)==slice(5,15)
+    # Whole run retained apart from the dropped head when max_frames is 0.
+    assert contiguous_window(rec,0,5,drop_initial=3)==slice(3,40)
+
+    # Composes with an existing valid_mask rather than overriding it.
+    valid=np.ones(40,bool);valid[12:18]=False
+    masked=replace(rec,valid_mask=valid)
+    # Longest valid span is 18:40 (22 frames) vs 0:12, so dropping 2 leading
+    # frames must not change the chosen segment.
+    assert contiguous_window(masked,0,5,drop_initial=2)==slice(18,40)
+    # Dropping leading frames can change which span is longest: here 0:30 is the
+    # winner normally, but once 25 frames go the later 31:40 span is longer.
+    short=replace(rec,valid_mask=np.r_[np.ones(30,bool),np.zeros(1,bool),np.ones(9,bool)])
+    assert contiguous_window(short,0,5)==slice(0,30)
+    assert contiguous_window(short,0,5,drop_initial=25)==slice(31,40)
+
+    # The caller's mask is never mutated in place.
+    before=valid.copy()
+    contiguous_window(masked,0,5,drop_initial=4)
+    assert np.array_equal(valid,before)
+
+    with pytest.raises(ValueError):
+        contiguous_window(rec,10,5,drop_initial=-1)
+    with pytest.raises(ValueError):  # nothing left to use
+        contiguous_window(rec,10,5,drop_initial=40)
+    with pytest.raises(ValueError):  # remaining segment shorter than min_frames
+        contiguous_window(rec,10,5,drop_initial=37)
+
+
+def test_drop_initial_frames_in_fit_public(tmp_path):
+    """The flag reaches fit_public, moves the window, and is recorded in config."""
+    for i,r in enumerate(records()):
+        save_run(tmp_path/"runs"/f"run-{i:05d}.npz",r)
+    paths=sorted((tmp_path/"runs").glob("*.npz"))
+    # max_frames must stay above fit_public's own 24-frame minimum segment length.
+    report=fit_public(paths,tmp_path/"out",mode="bold",epochs=1,max_frames=30,
+                      drop_initial_frames=3)
+    assert report["config"]["drop_initial_frames"]==3
+    assert all(run["window"]==[3,33] for run in report["runs"])
+
+    base=fit_public(paths,tmp_path/"out_base",mode="bold",epochs=1,max_frames=30)
+    assert base["config"]["drop_initial_frames"]==0
+    assert all(run["window"]==[0,30] for run in base["runs"])
+
+    with pytest.raises(ValueError):
+        fit_public(paths,tmp_path/"out_bad",mode="bold",epochs=1,drop_initial_frames=-1)
+
+
 def test_fmind_nifti_and_order():
     nib=pytest.importorskip("nibabel")
     rois=rois150()

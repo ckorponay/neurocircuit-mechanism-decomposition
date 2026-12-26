@@ -36,9 +36,23 @@ def load_run(path):
     return rec
 
 
-def contiguous_window(rec, max_frames, min_frames):
-    """Keep the longest *contiguous* valid segment; never concatenate censored frames."""
+def contiguous_window(rec, max_frames, min_frames, *, drop_initial=0):
+    """Keep the longest *contiguous* valid segment; never concatenate censored frames.
+
+    `drop_initial` discards that many frames from the START of the run before the
+    segment is chosen. Use it for non-steady-state (T1 equilibration) volumes: some
+    acquisitions retain a first volume whose intensity is tens of standard deviations
+    above the rest of the run, which corrupts any later per-run rescaling. Because
+    only leading frames are removed, the retained segment is still regularly sampled;
+    this is NOT scrubbing, and no interior frame is ever dropped.
+    """
+    if drop_initial < 0:
+        raise ValueError("drop_initial must be >= 0")
     m = np.ones(rec.timeseries.shape[1], bool) if rec.valid_mask is None else rec.valid_mask
+    if drop_initial:
+        # Copy so a caller's valid_mask is never mutated.
+        m = np.asarray(m).copy()
+        m[:drop_initial] = False
     cuts = np.flatnonzero(np.diff(np.r_[False, m, False]))
     spans = list(zip(cuts[::2], cuts[1::2]))
     if not spans:

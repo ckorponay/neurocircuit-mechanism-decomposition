@@ -77,6 +77,16 @@ frame indices. Even when the central timepoints match, the independently
 parcellated atlas arrays may differ in registration or coverage from our
 custom 164-region non-overlapping volume; never pool the two schemas.
 
+Some acquisitions retain the non-steady-state (T1 equilibration) first volume,
+whose intensity can exceed the rest of the run by tens of standard deviations.
+Because each run is z-scored over its selected segment, one such frame inflates
+the denominator and deflates every variance-scaled metric. Pass
+`--drop-initial-frames N` (default 0) to exclude leading frames from both the
+window and the rescaling; only leading frames are removed, so the retained
+segment stays regularly sampled and no interior frame is censored. The artifact
+is acquisition-specific rather than universal — inspect the first frames of a
+new dataset before choosing N.
+
 ```bash
 python -m neurocircuit.scripts.train_public \
   --runs public_runs/openfmind --out-dir public_results/openfmind_bold \
