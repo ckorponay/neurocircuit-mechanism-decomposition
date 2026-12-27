@@ -259,6 +259,39 @@ class LinearSSM(nn.Module):
         eye = torch.eye(self.n, device=block.device, dtype=torch.bool)
         return block.masked_fill(eye, 0.0)
 
+    @torch.no_grad()
+    def initialize_self_decay_(
+        self,
+        rates: torch.Tensor,
+        dynamics_mask: torch.Tensor | None = None,
+        coupling_fraction: float = 0.0,
+    ) -> None:
+        """Set each region's continuous self-decay (-A_c[r, r]) to rates[r].
+
+        By default A_c's diagonal is minus the summed |couplings| plus a constant, so the
+        initial decay mostly reflects how many masked sources a region has. Here each
+        region's masked couplings are rescaled to sum (in |.|) to coupling_fraction *
+        rates[r] (0 starts them at zero; the random pattern is kept otherwise) and
+        decay_raw supplies the rest. Diagonal-dominant continuous mode only.
+        """
+        if self.parameterization != "continuous" or self.continuous_stability_mode != "diagonal_dominant":
+            raise ValueError("self-decay initialization requires continuous + diagonal_dominant")
+        if not 0.0 <= coupling_fraction < 1.0:
+            raise ValueError("coupling_fraction must be in [0, 1)")
+        rates = torch.as_tensor(rates, dtype=self.decay_raw.dtype, device=self.decay_raw.device)
+        if rates.shape != (self.n,) or not torch.all(torch.isfinite(rates)) or torch.any(rates <= 0):
+            raise ValueError("rates must be a positive finite vector of length n_regions")
+        eye = torch.eye(self.n, dtype=torch.bool, device=rates.device)
+        m = self._mask_with_diagonal(dynamics_mask, rates.device)
+        allowed = ~eye if m is None else (m & ~eye)
+        row = (self.A_offdiag.abs() * allowed).sum(1)
+        scale = torch.where(row > 0, coupling_fraction * rates / row.clamp_min(1e-12), torch.zeros_like(row))
+        self.A_offdiag.mul_(scale[:, None])
+        A = self.effective_A_continuous(dynamics_mask)
+        coupling = (A - torch.diag(torch.diagonal(A))).abs().sum(1)
+        extra = (rates - coupling - self.continuous_stability_margin).clamp_min(1e-4)
+        self.decay_raw.copy_(torch.log(torch.expm1(extra)))  # inverse softplus
+
     def reliability(self) -> torch.Tensor | None:
         """Per-region signal fraction r in (0,1) of observed frames, or None if off."""
         if not self.observation_reliability:

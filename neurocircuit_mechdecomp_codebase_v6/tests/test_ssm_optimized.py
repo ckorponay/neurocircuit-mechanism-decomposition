@@ -110,3 +110,23 @@ def test_observation_reliability_shrinks_previous_frame():
     assert torch.allclose(pred, expected, atol=1e-6)
     pred.sum().backward()
     assert ssm.reliability_raw.grad.abs().sum() > 0
+
+
+def test_initialize_self_decay_matches_target_rates():
+    import pytest
+    R = 6
+    mask = torch.zeros(R, R, dtype=torch.bool)
+    mask[0, 1] = mask[2, 1] = mask[3, 1] = mask[4, 5] = True   # region 1 has in-degree 3
+    rates = torch.tensor([0.3, 0.3, 0.5, 1.0, 2.0, 0.4])
+    for frac in (0.0, 0.5):
+        torch.manual_seed(0)
+        ssm = LinearSSM(R, parameterization="continuous", continuous_stability_mode="diagonal_dominant")
+        ssm.initialize_self_decay_(rates, mask, coupling_fraction=frac)
+        A = ssm.effective_A_continuous(mask)
+        assert torch.allclose(-torch.diagonal(A), rates, atol=1e-5)
+        coupling = (A - torch.diag(torch.diagonal(A))).abs().sum(1)
+        expected = frac * rates * (mask.sum(0) > 0)        # only regions with sources keep couplings
+        assert torch.allclose(coupling, expected, atol=1e-5)
+        assert torch.linalg.eigvals(A).real.max().item() < 0
+    with pytest.raises(ValueError):
+        ssm.initialize_self_decay_(-rates, mask)
