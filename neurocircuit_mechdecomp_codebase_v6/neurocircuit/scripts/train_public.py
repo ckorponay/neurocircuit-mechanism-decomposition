@@ -31,6 +31,22 @@ def atlas_graph(name):
 # steps and validation passes also runs E-step inference, so epochs cost far more.
 TRAINING_DEFAULTS={"bold":dict(lr=1e-3,epochs=30,select_best_epoch=True),
                    "neural":dict(lr=1e-4,epochs=2,select_best_epoch=False)}
+RIDGE_GRID=(1e-3,3e-3,1e-2,3e-2,1e-1,3e-1,1.,3.)
+
+
+def fit_ridge_var1(series,groups,lambdas=RIDGE_GRID):
+    """Ridge VAR(1), x(t+1) = W.T x(t) with every region as a source, one fit per group.
+
+    series are [R,T] arrays; returns {group: {lam: W [R_source,R_target]}}. The penalty
+    is lam*n*I, with n the number of transitions in the group, so lam is per sample.
+    """
+    stats={}
+    for x,g in zip(series,groups):
+        a,b=x[:,:-1],x[:,1:]
+        xx,xy,n=stats.get(g,(0.,0.,0))
+        stats[g]=(xx+a@a.T,xy+a@b.T,n+a.shape[1])
+    return {g:{lam:np.linalg.solve(xx+lam*n*np.eye(len(xx)),xy) for lam in lambdas}
+            for g,(xx,xy,n) in stats.items()}
 
 
 def fit_public(paths,out,*,atlas="public150",mode="bold",epochs=None,seed=0,
@@ -153,6 +169,26 @@ def fit_public(paths,out,*,atlas="public150",mode="bold",epochs=None,seed=0,
             ar[tr]=(old[0]+num,old[1]+den)
         ar={k:n/d.clamp_min(1e-8) for k,(n,d) in ar.items()}
 
+    # Ridge VAR(1) baselines on train participants only: one fit per TR group (like the
+    # AR(1)) and one pooled over TRs. The ridge strength is the grid value with the lowest
+    # mean validation MSE, scored on the same frames as every other metric.
+    var1={}
+    if mode=="bold":
+        series={i:data[i][0].cpu().numpy().astype(np.float64) for i in range(len(records))}
+        def var1_mse(W,i):
+            x,burn=series[i],history_burn(records[i])
+            return float(np.mean((W.T@x[:,burn:-1]-x[:,1+burn:])**2))
+        for name,group in (("var1_pooled",lambda i:"all"),
+                           ("var1",lambda i:round(records[i].tr_seconds,6))):
+            fits=fit_ridge_var1([series[i] for i in train],[group(i) for i in train])
+            scored=[i for i in validation if group(i) in fits]
+            curve={lam:float(np.mean([var1_mse(fits[group(i)][lam],i) for i in scored]))
+                   for lam in RIDGE_GRID} if scored else {}
+            # No validation run at a training TR: reuse the pooled fit's ridge strength.
+            lam=min(curve,key=curve.get) if curve else var1["var1_pooled"]["lambda"]
+            var1[name]={"lambda":lam,"validation_mse_by_lambda":curve,"group":group,
+                        "W":{g:f[lam] for g,f in fits.items()}}
+
     history,validation_history,best=[],[],None
     rng=np.random.default_rng(seed)
     for epoch in range(epochs):
@@ -202,6 +238,9 @@ def fit_public(paths,out,*,atlas="public150",mode="bold",epochs=None,seed=0,
                 metrics["persistence_mse"]=mse(previous,target)
                 coefficient=ar.get(round(r.tr_seconds,6))
                 metrics["train_ar1_mse"]=None if coefficient is None else mse(previous*coefficient[None,:,None],target)
+                for name,v in var1.items():
+                    W=v["W"].get(v["group"](i))
+                    metrics[f"train_{name}_mse"]=None if W is None else var1_mse(W,i)
             else:
                 metrics["vascular_cleaned_bold_reconstruction_mse"]=float((est["observation"]["residual"]**2).mean())
                 # Offline inferred states, not independently measured neural truth.
@@ -216,6 +255,23 @@ def fit_public(paths,out,*,atlas="public150",mode="bold",epochs=None,seed=0,
             results.append({"path":str(paths[i]),"dataset":r.dataset,"subject":r.subject_id,
                  "run":r.run_id,"split":split,"tr_seconds":r.tr_seconds,
                  "window":[windows[i].start,windows[i].stop],**metrics})
+    # Held-out means over runs where every baseline exists (per-TR fits need a training
+    # run at the same TR). Validation chose the epoch and ridge strengths; test did not.
+    summary={}
+    if mode=="bold":
+        cols={"model":"dynamics_mse","persistence":"persistence_mse","ar1":"train_ar1_mse",
+              "var1":"train_var1_mse","var1_pooled":"train_var1_pooled_mse"}
+        names={"ar1":"AR(1)","var1":"ridge VAR(1)","var1_pooled":"pooled ridge VAR(1)"}
+        for split in ("validation","test"):
+            rows=[m for m in results if m["split"]==split and all(m[c] is not None for c in cols.values())]
+            if not rows:
+                continue
+            mean={k:float(np.mean([m[c] for m in rows])) for k,c in cols.items()}
+            summary[split]={"n_runs":len(rows),**{f"{k}_mse":v for k,v in mean.items()},
+                **{f"model_skill_vs_{k}_pct":100*(1-mean["model"]/mean[k]) for k in names}}
+            print(f"{split} ({len(rows)} runs): model MSE {mean['model']:.4f}; "+"; ".join(
+                f"{label} {mean[k]:.4f} (model {summary[split][f'model_skill_vs_{k}_pct']:+.1f}%)"
+                for k,label in names.items()),flush=True)
     config=dict(atlas=atlas,mode=mode,epochs=epochs,lr=lr,select_best_epoch=select_best_epoch,
                 seed=seed,max_frames=max_frames,
                 max_lag_seconds=max_lag_seconds,d_model=d_model,interaction_dim=interaction_dim,
@@ -229,7 +285,10 @@ def fit_public(paths,out,*,atlas="public150",mode="bold",epochs=None,seed=0,
         if mode=="bold" else "Exploratory alternating E/M inference on vascular-cleaned BOLD, not validated neural recovery"),
         "config":config,"training_loss":history,
         "validation_mse":validation_history if select_best_epoch else None,
-        "selected_epoch":selected_epoch,"runs":results}
+        "selected_epoch":selected_epoch,
+        "baselines":{name:{"lambda":v["lambda"],"validation_mse_by_lambda":v["validation_mse_by_lambda"]}
+                     for name,v in var1.items()},
+        "summary":summary,"runs":results}
     (out/"metrics.json").write_text(json.dumps(report,indent=2,allow_nan=False)+"\n")
     return report
 

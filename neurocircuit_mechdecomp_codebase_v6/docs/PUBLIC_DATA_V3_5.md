@@ -102,10 +102,17 @@ no implicit resampling, padding across subjects, or concatenation of censored
 frames. Different datasets can reuse subject identifiers; cross-dataset
 duplicate participants must be checked independently. Offline preprocessing
 and within-run z-scoring use the whole selected segment, so this is not a
-prospective real-time forecasting test. A diagonal AR baseline is fitted on
-training runs at each TR; metrics are per run. Validation runs never update the
-weights, but they do choose the saved epoch (below), so judge the model on test
-runs. Choose any other hyperparameters on validation only.
+prospective real-time forecasting test. Three linear baselines are fitted on
+training runs: a diagonal AR(1) at each TR, and two ridge VAR(1) models in which
+every region's previous frame predicts each region, one fitted per TR and one
+pooled over TRs. Every method is scored on the same frames of each run. Metrics
+are per run; `summary` in `metrics.json` (also printed) gives validation and
+test means and the model's skill against each baseline, over runs where every
+baseline exists. Validation runs never update any weights, but they do choose
+the saved epoch (below) and the VAR ridge strengths, so judge the model on test
+runs. Choose any other hyperparameters on validation only. AR(1) alone is a low
+bar: in the Open-fMIND evaluation the pooled ridge VAR(1) was 4.1% better than
+AR(1) and 0.7% better than the trained model.
 
 **Training defaults.** BOLD mode trains with Adam at lr 1e-3 for up to 30
 epochs. After each epoch it scores the validation runs, and it saves the epoch

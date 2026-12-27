@@ -10,7 +10,7 @@ from neurocircuit.data.public import save_run,load_run,subject_split,contiguous_
 from neurocircuit.data.schema import TimeseriesRecord
 from neurocircuit.data.openfmind import combine_run,read_range
 from neurocircuit.preprocessing.parcel_hemodynamics import load_rshrf_mat
-from neurocircuit.scripts.train_public import fit_public
+from neurocircuit.scripts.train_public import fit_public,fit_ridge_var1,RIDGE_GRID
 
 
 def records():
@@ -276,3 +276,32 @@ def test_fit_public_keeps_best_validation_epoch(tmp_path):
     assert last["validation_mse"] is None and last["selected_epoch"]==3
     assert last["training_loss"]==best["training_loss"]
     assert held(last)==pytest.approx(curve[-1])
+
+
+def test_ridge_var1_recovers_coupling():
+    rng=np.random.default_rng(0)
+    R=6;W=np.zeros((R,R));W[np.arange(R-1),np.arange(1,R)]=.7  # region r drives r+1
+    def run(T=2000):
+        x=np.zeros((R,T))
+        for t in range(1,T): x[:,t]=W.T@x[:,t-1]+rng.normal(size=R)
+        return x
+    fits=fit_ridge_var1([run(),run()],["a","a"],lambdas=(1e-6,1e3))
+    assert set(fits)=={"a"}
+    assert np.abs(fits["a"][1e-6]-W).max()<.05
+    assert np.abs(fits["a"][1e3]).max()<.01  # a heavy ridge shrinks toward zero
+
+
+def test_fit_public_reports_ridge_var1(tmp_path):
+    torch.set_num_threads(1)
+    paths=[save_run(tmp_path/f"run-{i}.npz",r) for i,r in enumerate(records())]
+    rep=fit_public(paths,tmp_path/"out",epochs=1,max_frames=30,max_lag_seconds=2,d_model=8,interaction_dim=4)
+    for name in ("var1","var1_pooled"):
+        assert rep["baselines"][name]["lambda"] in RIDGE_GRID
+        assert len(rep["baselines"][name]["validation_mse_by_lambda"])==len(RIDGE_GRID)
+    # One TR, so the per-TR and pooled fits coincide.
+    assert all(r["train_var1_mse"]==r["train_var1_pooled_mse"] for r in rep["runs"])
+    test=rep["summary"]["test"];runs=[r for r in rep["runs"] if r["split"]=="test"]
+    assert test["n_runs"]==len(runs)
+    assert test["var1_mse"]==pytest.approx(np.mean([r["train_var1_mse"] for r in runs]))
+    assert test["model_skill_vs_var1_pct"]==pytest.approx(100*(1-test["model_mse"]/test["var1_mse"]))
+    assert set(rep["summary"])=={"validation","test"}
