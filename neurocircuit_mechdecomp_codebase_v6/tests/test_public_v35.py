@@ -338,3 +338,15 @@ def test_global_low_rank_flag(tmp_path):
     assert "ssm.global_U" not in torch.load(tmp_path/"base"/"model.pt",weights_only=False)["model_state_dict"]
     with pytest.raises(ValueError):
         fit_public(paths,tmp_path/"bad",global_low_rank_rank=-1,**kw)
+
+
+def test_bold_mode_uses_whole_runs_by_default(tmp_path):
+    torch.set_num_threads(1)
+    paths=[save_run(tmp_path/f"run-{i}.npz",r) for i,r in enumerate(records())]
+    kw=dict(epochs=1,max_lag_seconds=2,d_model=8,interaction_dim=4)
+    rep=fit_public(paths,tmp_path/"full",drop_initial_frames=3,**kw)
+    assert rep["config"]["max_frames"]==0 and all(r["window"]==[3,40] for r in rep["runs"])
+    short=fit_public(paths,tmp_path/"short",max_frames=30,**kw)
+    assert all(r["window"]==[0,30] for r in short["runs"])
+    with pytest.raises(ValueError):
+        fit_public(paths,tmp_path/"bad",max_frames=-1,**kw)

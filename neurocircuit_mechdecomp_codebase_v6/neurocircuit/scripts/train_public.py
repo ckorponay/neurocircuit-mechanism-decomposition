@@ -35,8 +35,14 @@ def atlas_graph(name,within_subcortical=False):
 # pairs to the dynamics mask lowered held-out MSE by a further 0.3% in the same
 # cross-validation (lower on 72% of participants), mostly in striatum. Adding them to the
 # routing mask as well made no difference.
-TRAINING_DEFAULTS={"bold":dict(lr=1e-3,epochs=30,select_best_epoch=True,within_subcortical_edges=True),
-                   "neural":dict(lr=1e-4,epochs=2,select_best_epoch=False,within_subcortical_edges=False)}
+# Whole runs (max_frames 0) in BOLD mode: training on full runs instead of 128-frame
+# windows lowered held-out MSE on full runs by 1.0% in the same cross-validation (lower on
+# 77% of participants). Best epochs moved later (mostly 36-39), hence up to 50 epochs.
+# Neural mode keeps 128 frames, since its E-step inference cost grows with run length.
+TRAINING_DEFAULTS={"bold":dict(lr=1e-3,epochs=50,select_best_epoch=True,within_subcortical_edges=True,
+                               max_frames=0),
+                   "neural":dict(lr=1e-4,epochs=2,select_best_epoch=False,within_subcortical_edges=False,
+                                 max_frames=128)}
 RIDGE_GRID=(1e-3,3e-3,1e-2,3e-2,1e-1,3e-1,1.,3.)
 
 
@@ -56,13 +62,13 @@ def fit_ridge_var1(series,groups,lambdas=RIDGE_GRID):
 
 
 def fit_public(paths,out,*,atlas="public150",mode="bold",epochs=None,seed=0,
-               max_frames=128,max_lag_seconds=6.,map_steps=25,outer_steps=2,
+               max_frames=None,max_lag_seconds=6.,map_steps=25,outer_steps=2,
                d_model=24,interaction_dim=8,device="cpu",architecture="v3.5",
                temporal_kernel_size=5,drop_initial_frames=0,lr=None,
                select_best_epoch=None,within_subcortical_edges=None,global_low_rank_rank=0):
     """Train on the training subjects and evaluate every run.
 
-    epochs, lr, select_best_epoch and within_subcortical_edges default per mode
+    epochs, lr, select_best_epoch, within_subcortical_edges and max_frames default per mode
     (TRAINING_DEFAULTS); within_subcortical_edges defaults off for cbgtc_v1.
     global_low_rank_rank > 0 adds a shared all-region low-rank term to the SSM (off by
     default: ranks 1 and 3 did not improve held-out MSE on Open-fMIND). With
@@ -83,10 +89,12 @@ def fit_public(paths,out,*,atlas="public150",mode="bold",epochs=None,seed=0,
     lr=defaults["lr"] if lr is None else lr
     if select_best_epoch is None:
         select_best_epoch=defaults["select_best_epoch"]
+    if max_frames is None:
+        max_frames=defaults["max_frames"]
     if within_subcortical_edges is None:
         within_subcortical_edges=defaults["within_subcortical_edges"] and atlas=="public150"
     if (epochs<1 or not np.isfinite(lr) or lr<=0 or map_steps<1 or outer_steps<1
-            or global_low_rank_rank<0):
+            or global_low_rank_rank<0 or max_frames<0):
         raise ValueError("Invalid run configuration")
     if drop_initial_frames<0:
         raise ValueError("drop_initial_frames must be >= 0")
@@ -327,7 +335,8 @@ def main():
              f"mask; public150 only (default: {by_mode('within_subcortical_edges')})")
     p.add_argument("--global-low-rank-rank",type=int,default=0,
         help="Rank of a shared all-region low-rank term in the SSM dynamics (default: 0, off)")
-    p.add_argument("--max-frames",type=int,default=128)
+    p.add_argument("--max-frames",type=int,default=None,
+        help=f"Frames kept per run, 0 for the whole run (default: {by_mode('max_frames')})")
     p.add_argument("--drop-initial-frames",type=int,default=0,
         help="Discard this many leading frames per run (non-steady-state/T1 "
              "equilibration volumes) before windowing and per-run rescaling. "

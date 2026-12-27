@@ -118,21 +118,24 @@ runs. Choose any other hyperparameters on validation only. AR(1) alone is a low
 bar: in the Open-fMIND evaluation the pooled ridge VAR(1) was 4.1% better than
 AR(1) and 0.4% better than the trained model.
 
-**Training defaults.** BOLD mode trains with Adam at lr 1e-3 for up to 30
-epochs. After each epoch it scores the validation runs, and it saves the epoch
-with the lowest mean validation one-step MSE (`validation_mse` and
-`selected_epoch` in `metrics.json`). In a five-fold participant
-cross-validation on 120 Open-fMIND participants (six sites, first 3 frames
-dropped), these settings gave 3.4% lower held-out MSE than the train-fitted
-AR(1), with best epochs between 17 and 22. Adding the within-subcortical edges
-(above) raised that to 3.7%: lower MSE on 72% of participants, mostly in
-striatum. A default run on 60 participants takes about 6 minutes on two CPU
-threads. The earlier defaults (lr 1e-4, 2 epochs, no within-subcortical edges)
+**Training defaults.** BOLD mode trains with Adam at lr 1e-3 on each run's
+whole retained segment for up to 50 epochs. After each epoch it scores the
+validation runs, and it saves the epoch with the lowest mean validation
+one-step MSE (`validation_mse` and `selected_epoch` in `metrics.json`). In a
+five-fold participant cross-validation on 120 Open-fMIND participants (six
+sites, first 3 frames dropped), lr 1e-3 with this epoch selection gave 3.4%
+lower held-out MSE than the train-fitted AR(1) on 128-frame windows. Adding
+the within-subcortical edges (above) raised that to 3.7%, mostly in striatum.
+Training on whole runs instead of 128-frame windows then lowered held-out MSE
+on whole runs by a further 1.0% (lower on 77% of participants), and the best
+epochs moved to about 36-39, hence the 50-epoch cap. A default run on 60 participants takes about 14 minutes on two CPU threads. The
+earlier defaults (lr 1e-4, 2 epochs, 128 frames, no within-subcortical edges)
 left the weights close to their initialization and were 0.5% worse than
 AR(1). To reproduce a run made with the earlier defaults, pass `--lr 1e-4
---epochs 2 --no-select-best-epoch --no-within-subcortical-edges`. Neural mode
-keeps lr 1e-4, 2 epochs, the last epoch and the original masks: these settings
-are untested there, and every neural-mode epoch also runs E-step inference.
+--epochs 2 --max-frames 128 --no-select-best-epoch
+--no-within-subcortical-edges`. Neural mode keeps lr 1e-4, 2 epochs, 128
+frames, the last epoch and the original masks: these settings are untested
+there, and every neural-mode epoch also runs E-step inference.
 
 **Optional global component.** `--global-low-rank-rank K` adds a learned rank-K
 term over all regions to the SSM dynamics, like the cortical low-rank block but
@@ -191,7 +194,7 @@ weights; reports latent dynamics residual and vascular-cleaned BOLD
 reconstruction error, not neural ground truth. It exports x_hat, A_d, B_d and
 routing/lag summaries per run. These parameters require synthetic recovery,
 repeatability and task/perturbation validation before mechanistic interpretation.
-The model uses short pilot defaults (6-second lag window, 128 frames, 24 model
+Neural mode uses short pilot defaults (6-second lag window, 128 frames, 24 model
 dimensions); grant-scale configuration and physiologically validated windows
 should be chosen separately. `--max-frames 0` keeps the whole run. Initial HRF
 convolution uses zero prehistory and may have edge bias; inspect boundary
