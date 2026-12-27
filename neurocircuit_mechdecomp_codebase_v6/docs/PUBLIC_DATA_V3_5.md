@@ -69,7 +69,11 @@ Pallidum-mediated routes are coarse hypotheses; hyperdirect, substantia nigra,
 VTA, STN and ventral pallidum mechanisms cannot be resolved with this atlas.
 The primary 164-region graph is unchanged. Both graphs keep cortical
 within-network dynamics and low-rank cortical propagation separate from the
-core routing head.
+core routing head. In BOLD mode `train_public` also adds the 642 pairs of
+distinct regions inside one subcortical structure (striatum, thalamus,
+hippocampus, amygdala or pallidum, across hemispheres) to the public150
+dynamics mask, not the routing mask; `--no-within-subcortical-edges` removes
+them.
 
 Only the **quasiraw** corpus is ingested. The preproc corpus can delete frames;
 a shortened series cannot be treated as regularly sampled without the original
@@ -112,7 +116,7 @@ baseline exists. Validation runs never update any weights, but they do choose
 the saved epoch (below) and the VAR ridge strengths, so judge the model on test
 runs. Choose any other hyperparameters on validation only. AR(1) alone is a low
 bar: in the Open-fMIND evaluation the pooled ridge VAR(1) was 4.1% better than
-AR(1) and 0.7% better than the trained model.
+AR(1) and 0.4% better than the trained model.
 
 **Training defaults.** BOLD mode trains with Adam at lr 1e-3 for up to 30
 epochs. After each epoch it scores the validation runs, and it saves the epoch
@@ -120,13 +124,15 @@ with the lowest mean validation one-step MSE (`validation_mse` and
 `selected_epoch` in `metrics.json`). In a five-fold participant
 cross-validation on 120 Open-fMIND participants (six sites, first 3 frames
 dropped), these settings gave 3.4% lower held-out MSE than the train-fitted
-AR(1), with best epochs between 17 and 22. A default run on 60 participants
-takes about 6 minutes on two CPU threads. The earlier defaults (lr 1e-4,
-2 epochs) left the weights close to their initialization and were 0.5% worse
-than AR(1). To reproduce a run made with the earlier defaults, pass
-`--lr 1e-4 --epochs 2 --no-select-best-epoch`. Neural mode keeps lr 1e-4,
-2 epochs and the last epoch: these settings are untested there, and every
-neural-mode epoch also runs E-step inference.
+AR(1), with best epochs between 17 and 22. Adding the within-subcortical edges
+(above) raised that to 3.7%: lower MSE on 72% of participants, mostly in
+striatum. A default run on 60 participants takes about 6 minutes on two CPU
+threads. The earlier defaults (lr 1e-4, 2 epochs, no within-subcortical edges)
+left the weights close to their initialization and were 0.5% worse than
+AR(1). To reproduce a run made with the earlier defaults, pass `--lr 1e-4
+--epochs 2 --no-select-best-epoch --no-within-subcortical-edges`. Neural mode
+keeps lr 1e-4, 2 epochs, the last epoch and the original masks: these settings
+are untested there, and every neural-mode epoch also runs E-step inference.
 
 ## 4. Optional parcel-level RAPIDTIDE and rsHRF
 

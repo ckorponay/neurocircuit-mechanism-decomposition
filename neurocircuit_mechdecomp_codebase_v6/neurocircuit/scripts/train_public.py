@@ -15,10 +15,12 @@ from neurocircuit.training.losses import latent_dynamics_loss
 from neurocircuit.utils.seed import seed_all
 
 
-def atlas_graph(name):
+def atlas_graph(name,within_subcortical=False):
     if name=="public150":
-        return [r.roi_id for r in rois150()],*masks150()
+        return [r.roi_id for r in rois150()],*masks150(within_subcortical)
     if name=="cbgtc_v1":
+        if within_subcortical:
+            raise ValueError("within-subcortical edges are only defined and tested for public150")
         return canonical_roi_ids(),build_routing_mask(),build_dynamics_mask()
     raise ValueError(name)
 
@@ -29,8 +31,12 @@ def atlas_graph(name):
 # The earlier lr 1e-4 for 2 epochs barely moved the weights and was 0.5% worse than AR(1).
 # Neural mode keeps its pilot settings until they are tested there; each of its training
 # steps and validation passes also runs E-step inference, so epochs cost far more.
-TRAINING_DEFAULTS={"bold":dict(lr=1e-3,epochs=30,select_best_epoch=True),
-                   "neural":dict(lr=1e-4,epochs=2,select_best_epoch=False)}
+# Within-subcortical edges (public150 only): adding the 642 within-structure subcortical
+# pairs to the dynamics mask lowered held-out MSE by a further 0.3% in the same
+# cross-validation (lower on 72% of participants), mostly in striatum. Adding them to the
+# routing mask as well made no difference.
+TRAINING_DEFAULTS={"bold":dict(lr=1e-3,epochs=30,select_best_epoch=True,within_subcortical_edges=True),
+                   "neural":dict(lr=1e-4,epochs=2,select_best_epoch=False,within_subcortical_edges=False)}
 RIDGE_GRID=(1e-3,3e-3,1e-2,3e-2,1e-1,3e-1,1.,3.)
 
 
@@ -53,10 +59,11 @@ def fit_public(paths,out,*,atlas="public150",mode="bold",epochs=None,seed=0,
                max_frames=128,max_lag_seconds=6.,map_steps=25,outer_steps=2,
                d_model=24,interaction_dim=8,device="cpu",architecture="v3.5",
                temporal_kernel_size=5,drop_initial_frames=0,lr=None,
-               select_best_epoch=None):
+               select_best_epoch=None,within_subcortical_edges=None):
     """Train on the training subjects and evaluate every run.
 
-    epochs, lr and select_best_epoch default per mode (TRAINING_DEFAULTS). With
+    epochs, lr, select_best_epoch and within_subcortical_edges default per mode
+    (TRAINING_DEFAULTS); within_subcortical_edges defaults off for cbgtc_v1. With
     select_best_epoch, validation runs are scored after every epoch and the saved model
     holds the epoch with the lowest mean validation one-step MSE. Validation runs never
     update the weights.
@@ -74,12 +81,14 @@ def fit_public(paths,out,*,atlas="public150",mode="bold",epochs=None,seed=0,
     lr=defaults["lr"] if lr is None else lr
     if select_best_epoch is None:
         select_best_epoch=defaults["select_best_epoch"]
+    if within_subcortical_edges is None:
+        within_subcortical_edges=defaults["within_subcortical_edges"] and atlas=="public150"
     if epochs<1 or not np.isfinite(lr) or lr<=0 or map_steps<1 or outer_steps<1:
         raise ValueError("Invalid run configuration")
     if drop_initial_frames<0:
         raise ValueError("drop_initial_frames must be >= 0")
     seed_all(seed)
-    ids,routing,dynamics=atlas_graph(atlas)
+    ids,routing,dynamics=atlas_graph(atlas,within_subcortical_edges)
     paths=list(map(Path,paths))
     records=[load_run(p) for p in paths]
     if not records:
@@ -277,7 +286,7 @@ def fit_public(paths,out,*,atlas="public150",mode="bold",epochs=None,seed=0,
                 max_lag_seconds=max_lag_seconds,d_model=d_model,interaction_dim=interaction_dim,
                 map_steps=map_steps,outer_steps=outer_steps,architecture=architecture,
                 temporal_kernel_size=kernel,input_coupling="diagonal" if v4 else "low_rank",
-                drop_initial_frames=drop_initial_frames)
+                drop_initial_frames=drop_initial_frames,within_subcortical_edges=within_subcortical_edges)
     torch.save({"model_state_dict":model.state_dict(),"config":config,
                 "selected_epoch":selected_epoch,"roi_ids":ids,
                 "routing_mask":routing,"dynamics_mask":dynamics},out/"model.pt")
@@ -309,6 +318,9 @@ def main():
     p.add_argument("--select-best-epoch",action=argparse.BooleanOptionalAction,default=None,
         help="Save the epoch with the lowest mean validation one-step MSE instead of the "
              f"last epoch (default: {by_mode('select_best_epoch')})")
+    p.add_argument("--within-subcortical-edges",action=argparse.BooleanOptionalAction,default=None,
+        help="Add within-structure subcortical edges (e.g. striatum-striatum) to the dynamics "
+             f"mask; public150 only (default: {by_mode('within_subcortical_edges')})")
     p.add_argument("--max-frames",type=int,default=128)
     p.add_argument("--drop-initial-frames",type=int,default=0,
         help="Discard this many leading frames per run (non-steady-state/T1 "
@@ -327,7 +339,7 @@ def main():
          seed=a.seed,max_frames=a.max_frames,max_lag_seconds=a.max_lag_seconds,
          map_steps=a.map_steps,outer_steps=a.outer_steps,device=a.device,
          architecture=a.architecture,temporal_kernel_size=a.temporal_kernel_size,
-         drop_initial_frames=a.drop_initial_frames)
+         drop_initial_frames=a.drop_initial_frames,within_subcortical_edges=a.within_subcortical_edges)
 
 if __name__=="__main__":
     main()

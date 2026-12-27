@@ -305,3 +305,22 @@ def test_fit_public_reports_ridge_var1(tmp_path):
     assert test["var1_mse"]==pytest.approx(np.mean([r["train_var1_mse"] for r in runs]))
     assert test["model_skill_vs_var1_pct"]==pytest.approx(100*(1-test["model_mse"]/test["var1_mse"]))
     assert set(rep["summary"])=={"validation","test"}
+
+
+def test_within_subcortical_edges(tmp_path):
+    torch.set_num_threads(1)
+    ids={r.roi_id:i for i,r in enumerate(rois150())}
+    route,dyn=masks150();route2,dyn2=masks150(within_subcortical=True)
+    assert np.array_equal(route,route2) and np.all(dyn2[dyn]) and (dyn2&~dyn).sum()==642
+    assert dyn2[ids["S_L_PutVA"],ids["S_R_CauBody"]] and not dyn[ids["S_L_PutVA"],ids["S_R_CauBody"]]
+    assert not dyn2[ids["Th_L_VAi"],ids["GP_L_Ant"]]  # across structures: unchanged
+    assert not np.any(np.diag(dyn2))
+    paths=[save_run(tmp_path/f"run-{i}.npz",r) for i,r in enumerate(records())]
+    kw=dict(epochs=1,max_frames=30,max_lag_seconds=2,d_model=8,interaction_dim=4)
+    on=fit_public(paths,tmp_path/"on",**kw)  # default in bold mode
+    off=fit_public(paths,tmp_path/"off",within_subcortical_edges=False,**kw)
+    assert on["config"]["within_subcortical_edges"] and not off["config"]["within_subcortical_edges"]
+    assert np.array_equal(torch.load(tmp_path/"on"/"model.pt",weights_only=False)["dynamics_mask"],dyn2)
+    assert np.array_equal(torch.load(tmp_path/"off"/"model.pt",weights_only=False)["dynamics_mask"],dyn)
+    with pytest.raises(ValueError,match="public150"):
+        fit_public(paths,tmp_path/"bad",atlas="cbgtc_v1",within_subcortical_edges=True,**kw)
