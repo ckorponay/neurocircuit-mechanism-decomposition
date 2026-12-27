@@ -248,3 +248,31 @@ def test_fmind_indexed_download(tmp_path,monkeypatch):
     rec=load_run(paths[0])
     assert rec.timeseries.shape==(150,30)
     assert rec.metadata["dataset_revision"]=="mocksha"
+
+
+def test_fit_public_keeps_best_validation_epoch(tmp_path):
+    """The saved model is the epoch with the lowest validation MSE, and scoring the
+    validation runs leaves training unchanged."""
+    torch.set_num_threads(1)
+    recs=records()
+    splits=subject_split(recs,seed=0)
+    def ar(c,seed):
+        e=np.random.default_rng(seed).normal(size=(150,40));x=np.zeros_like(e)
+        for t in range(1,40): x[:,t]=c*x[:,t-1]+e[:,t]
+        return x.astype(np.float32)
+    # Training on white noise pulls the own-lag toward zero, so the strongly
+    # autocorrelated held-out runs get worse every epoch.
+    paths=[save_run(tmp_path/f"run-{i}.npz",replace(r,timeseries=ar(0. if s=="train" else .95,i)))
+           for i,(r,s) in enumerate(zip(recs,splits))]
+    kw=dict(epochs=3,lr=3e-3,max_frames=30,max_lag_seconds=2,d_model=8,interaction_dim=4)
+    best=fit_public(paths,tmp_path/"best",**kw)
+    last=fit_public(paths,tmp_path/"last",select_best_epoch=False,**kw)
+    curve=best["validation_mse"]
+    held=lambda rep: np.mean([r["dynamics_mse"] for r in rep["runs"] if r["split"]=="validation"])
+    assert best["config"]["lr"]==3e-3 and best["config"]["select_best_epoch"]
+    assert len(curve)==3 and curve[0]<curve[1]<curve[2] and best["selected_epoch"]==1
+    assert held(best)==pytest.approx(curve[0])
+    assert torch.load(tmp_path/"best"/"model.pt",weights_only=False)["selected_epoch"]==1
+    assert last["validation_mse"] is None and last["selected_epoch"]==3
+    assert last["training_loss"]==best["training_loss"]
+    assert held(last)==pytest.approx(curve[-1])

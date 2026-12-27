@@ -23,17 +23,42 @@ def atlas_graph(name):
     raise ValueError(name)
 
 
-def fit_public(paths,out,*,atlas="public150",mode="bold",epochs=2,seed=0,
+# BOLD-mode defaults come from a 5-fold participant cross-validation on 120 Open-fMIND
+# participants (six sites): lr 1e-3, keeping the epoch with the lowest validation MSE
+# (best epochs 17-22), gave 3.4% lower held-out one-step MSE than the train-fitted AR(1).
+# The earlier lr 1e-4 for 2 epochs barely moved the weights and was 0.5% worse than AR(1).
+# Neural mode keeps its pilot settings until they are tested there; each of its training
+# steps and validation passes also runs E-step inference, so epochs cost far more.
+TRAINING_DEFAULTS={"bold":dict(lr=1e-3,epochs=30,select_best_epoch=True),
+                   "neural":dict(lr=1e-4,epochs=2,select_best_epoch=False)}
+
+
+def fit_public(paths,out,*,atlas="public150",mode="bold",epochs=None,seed=0,
                max_frames=128,max_lag_seconds=6.,map_steps=25,outer_steps=2,
                d_model=24,interaction_dim=8,device="cpu",architecture="v3.5",
-               temporal_kernel_size=5,drop_initial_frames=0):
+               temporal_kernel_size=5,drop_initial_frames=0,lr=None,
+               select_best_epoch=None):
+    """Train on the training subjects and evaluate every run.
+
+    epochs, lr and select_best_epoch default per mode (TRAINING_DEFAULTS). With
+    select_best_epoch, validation runs are scored after every epoch and the saved model
+    holds the epoch with the lowest mean validation one-step MSE. Validation runs never
+    update the weights.
+    """
     if architecture not in ("v3.5","v4") or temporal_kernel_size < 1:
         raise ValueError("Invalid architecture or temporal kernel")
     v4=architecture=="v4"
     kernel=temporal_kernel_size if v4 else 1
     def history_burn(r):
         return max(int(np.ceil(max_lag_seconds/r.tr_seconds)),kernel-1)
-    if mode not in ("bold","neural") or epochs<1 or map_steps<1 or outer_steps<1:
+    if mode not in ("bold","neural"):
+        raise ValueError("Invalid run configuration")
+    defaults=TRAINING_DEFAULTS[mode]
+    epochs=defaults["epochs"] if epochs is None else epochs
+    lr=defaults["lr"] if lr is None else lr
+    if select_best_epoch is None:
+        select_best_epoch=defaults["select_best_epoch"]
+    if epochs<1 or not np.isfinite(lr) or lr<=0 or map_steps<1 or outer_steps<1:
         raise ValueError("Invalid run configuration")
     if drop_initial_frames<0:
         raise ValueError("drop_initial_frames must be >= 0")
@@ -67,10 +92,11 @@ def fit_public(paths,out,*,atlas="public150",mode="bold",epochs=2,seed=0,
         temporal_kernel_size=kernel).to(device)
     route=torch.as_tensor(routing,device=device)
     dyn=torch.as_tensor(dynamics,device=device)
-    opt=torch.optim.Adam(model.parameters(),lr=1e-4)
+    opt=torch.optim.Adam(model.parameters(),lr=lr)
     out=Path(out)
     out.mkdir(parents=True,exist_ok=False)
     train=[i for i,s in enumerate(splits) if s=="train"]
+    validation=[i for i,s in enumerate(splits) if s=="validation"]
     hrs=[]
     if mode=="neural":
         for path,r in zip(paths,records):
@@ -103,6 +129,18 @@ def fit_public(paths,out,*,atlas="public150",mode="bold",epochs=2,seed=0,
             tr_seconds=records[i].tr_seconds,max_lag_seconds=max_lag_seconds,return_details=True,
             burn_in=history_burn(records[i]) if v4 else 0)
 
+    def validation_mse():
+        # The "dynamics_mse" reported below, averaged over validation runs.
+        model.eval()
+        values=[]
+        for i in validation:
+            x,_=estimate(i)
+            with torch.no_grad():
+                _,detail=loss(i,x)
+            burn=history_burn(records[i])
+            values.append(float(torch.mean((detail["prediction"][:,:,burn:]-x[:,:,1+burn:])**2)))
+        return float(np.mean(values))
+
     # Fit a diagonal AR coefficient on train participants only (per TR group).
     ar={}
     if mode=="bold":
@@ -115,7 +153,7 @@ def fit_public(paths,out,*,atlas="public150",mode="bold",epochs=2,seed=0,
             ar[tr]=(old[0]+num,old[1]+den)
         ar={k:n/d.clamp_min(1e-8) for k,(n,d) in ar.items()}
 
-    history=[]
+    history,validation_history,best=[],[],None
     rng=np.random.default_rng(seed)
     for epoch in range(epochs):
         model.train()
@@ -131,7 +169,21 @@ def fit_public(paths,out,*,atlas="public150",mode="bold",epochs=2,seed=0,
             opt.step()
             losses.append(float(val.detach()))
         history.append(float(np.mean(losses)))
-        print(f"{mode} epoch {epoch+1}/{epochs}: {history[-1]:.6g}",flush=True)
+        line=f"{mode} epoch {epoch+1}/{epochs}: {history[-1]:.6g}"
+        if select_best_epoch:
+            validation_history.append(validation_mse())
+            if not np.isfinite(validation_history[-1]):
+                raise RuntimeError("Nonfinite validation MSE")
+            if best is None or validation_history[-1]<best[0]:
+                best=(validation_history[-1],epoch+1,
+                      {k:v.detach().clone() for k,v in model.state_dict().items()})
+            line+=f", validation MSE {validation_history[-1]:.6g}"
+        print(line,flush=True)
+    selected_epoch=epochs
+    if select_best_epoch:
+        model.load_state_dict(best[2])
+        selected_epoch=best[1]
+        print(f"keeping epoch {selected_epoch} (lowest validation MSE {best[0]:.6g})",flush=True)
 
     model.eval()
     results=[]
@@ -164,16 +216,20 @@ def fit_public(paths,out,*,atlas="public150",mode="bold",epochs=2,seed=0,
             results.append({"path":str(paths[i]),"dataset":r.dataset,"subject":r.subject_id,
                  "run":r.run_id,"split":split,"tr_seconds":r.tr_seconds,
                  "window":[windows[i].start,windows[i].stop],**metrics})
-    config=dict(atlas=atlas,mode=mode,epochs=epochs,seed=seed,max_frames=max_frames,
+    config=dict(atlas=atlas,mode=mode,epochs=epochs,lr=lr,select_best_epoch=select_best_epoch,
+                seed=seed,max_frames=max_frames,
                 max_lag_seconds=max_lag_seconds,d_model=d_model,interaction_dim=interaction_dim,
                 map_steps=map_steps,outer_steps=outer_steps,architecture=architecture,
                 temporal_kernel_size=kernel,input_coupling="diagonal" if v4 else "low_rank",
                 drop_initial_frames=drop_initial_frames)
-    torch.save({"model_state_dict":model.state_dict(),"config":config,"roi_ids":ids,
+    torch.save({"model_state_dict":model.state_dict(),"config":config,
+                "selected_epoch":selected_epoch,"roi_ids":ids,
                 "routing_mask":routing,"dynamics_mask":dynamics},out/"model.pt")
     report={"mode":mode,"interpretation":("Offline BOLD one-step prediction; not inferred neural signals"
         if mode=="bold" else "Exploratory alternating E/M inference on vascular-cleaned BOLD, not validated neural recovery"),
-        "config":config,"training_loss":history,"runs":results}
+        "config":config,"training_loss":history,
+        "validation_mse":validation_history if select_best_epoch else None,
+        "selected_epoch":selected_epoch,"runs":results}
     (out/"metrics.json").write_text(json.dumps(report,indent=2,allow_nan=False)+"\n")
     return report
 
@@ -186,7 +242,14 @@ def main():
     p.add_argument("--mode",choices=["bold","neural"],default="bold")
     p.add_argument("--architecture",choices=["v3.5","v4"],default="v3.5")
     p.add_argument("--temporal-kernel-size",type=int,default=5)
-    p.add_argument("--epochs",type=int,default=2)
+    by_mode=lambda key: ", ".join(f"{v[key]} in {m} mode" for m,v in TRAINING_DEFAULTS.items())
+    p.add_argument("--epochs",type=int,default=None,
+        help=f"Maximum training epochs (default: {by_mode('epochs')})")
+    p.add_argument("--lr",type=float,default=None,
+        help=f"Adam learning rate (default: {by_mode('lr')})")
+    p.add_argument("--select-best-epoch",action=argparse.BooleanOptionalAction,default=None,
+        help="Save the epoch with the lowest mean validation one-step MSE instead of the "
+             f"last epoch (default: {by_mode('select_best_epoch')})")
     p.add_argument("--max-frames",type=int,default=128)
     p.add_argument("--drop-initial-frames",type=int,default=0,
         help="Discard this many leading frames per run (non-steady-state/T1 "
@@ -201,7 +264,8 @@ def main():
     a=p.parse_args()
     torch.set_num_threads(a.threads)
     fit_public(sorted(Path(a.runs).glob("*.npz")),a.out_dir,atlas=a.atlas,mode=a.mode,
-         epochs=a.epochs,seed=a.seed,max_frames=a.max_frames,max_lag_seconds=a.max_lag_seconds,
+         epochs=a.epochs,lr=a.lr,select_best_epoch=a.select_best_epoch,
+         seed=a.seed,max_frames=a.max_frames,max_lag_seconds=a.max_lag_seconds,
          map_steps=a.map_steps,outer_steps=a.outer_steps,device=a.device,
          architecture=a.architecture,temporal_kernel_size=a.temporal_kernel_size,
          drop_initial_frames=a.drop_initial_frames)

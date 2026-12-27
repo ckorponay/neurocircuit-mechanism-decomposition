@@ -90,7 +90,7 @@ new dataset before choosing N.
 ```bash
 python -m neurocircuit.scripts.train_public \
   --runs public_runs/openfmind --out-dir public_results/openfmind_bold \
-  --atlas public150 --mode bold --epochs 2
+  --atlas public150 --mode bold
 ```
 
 **BOLD mode** learns retrospective one-step BOLD dynamics (not neural activity).
@@ -103,8 +103,23 @@ frames. Different datasets can reuse subject identifiers; cross-dataset
 duplicate participants must be checked independently. Offline preprocessing
 and within-run z-scoring use the whole selected segment, so this is not a
 prospective real-time forecasting test. A diagonal AR baseline is fitted on
-training runs at each TR; metrics are per run, and validation/test are not used
-for optimization. Choose hyperparameters on validation only.
+training runs at each TR; metrics are per run. Validation runs never update the
+weights, but they do choose the saved epoch (below), so judge the model on test
+runs. Choose any other hyperparameters on validation only.
+
+**Training defaults.** BOLD mode trains with Adam at lr 1e-3 for up to 30
+epochs. After each epoch it scores the validation runs, and it saves the epoch
+with the lowest mean validation one-step MSE (`validation_mse` and
+`selected_epoch` in `metrics.json`). In a five-fold participant
+cross-validation on 120 Open-fMIND participants (six sites, first 3 frames
+dropped), these settings gave 3.4% lower held-out MSE than the train-fitted
+AR(1), with best epochs between 17 and 22. A default run on 60 participants
+takes about 6 minutes on two CPU threads. The earlier defaults (lr 1e-4,
+2 epochs) left the weights close to their initialization and were 0.5% worse
+than AR(1). To reproduce a run made with the earlier defaults, pass
+`--lr 1e-4 --epochs 2 --no-select-best-epoch`. Neural mode keeps lr 1e-4,
+2 epochs and the last epoch: these settings are untested there, and every
+neural-mode epoch also runs E-step inference.
 
 ## 4. Optional parcel-level RAPIDTIDE and rsHRF
 
