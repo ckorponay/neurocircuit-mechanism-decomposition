@@ -39,6 +39,7 @@ class NeurocircuitMechDecomp(nn.Module):
         persistent_anchor_seconds: float = 1.,
         modulator_triplets=None,
         global_low_rank_rank: int = 0,
+        observation_reliability: bool = False,
     ):
         super().__init__()
         if (attention_mode == "persistent_kernel") != (input_coupling == "identity"):
@@ -53,6 +54,7 @@ class NeurocircuitMechDecomp(nn.Module):
             cortical_low_rank_rank=cortical_low_rank_rank,
             input_coupling=input_coupling,
             global_low_rank_rank=global_low_rank_rank,
+            observation_reliability=observation_reliability,
         )
         self.transformer = TransformerPropagationHead(
             d_model=d_model,

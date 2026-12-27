@@ -93,3 +93,20 @@ def test_global_low_rank_block_starts_inert_crosses_mask_and_stays_stable():
     with pytest.raises(ValueError):
         LinearSSM(R, parameterization="continuous", continuous_stability_mode="projected",
                   global_low_rank_rank=1)
+
+
+def test_observation_reliability_shrinks_previous_frame():
+    R, T = 4, 7
+    kw = dict(parameterization="continuous", continuous_stability_mode="diagonal_dominant")
+    assert LinearSSM(R, **kw).reliability() is None
+    assert "reliability_raw" not in dict(LinearSSM(R, **kw).named_parameters())
+    ssm = LinearSSM(R, observation_reliability=True, **kw)
+    r = ssm.reliability()
+    assert torch.allclose(r, torch.full((R,), torch.sigmoid(torch.tensor(2.0)).item()))
+    x = torch.randn(1, R, T)
+    A_d, _ = ssm.step_matrices(1.5)
+    expected = ((x[:, :, :-1] * r[None, :, None]).transpose(1, 2) @ A_d.T).transpose(1, 2)
+    pred = ssm.transition_prediction(x, u=None, tr_seconds=1.5)
+    assert torch.allclose(pred, expected, atol=1e-6)
+    pred.sum().backward()
+    assert ssm.reliability_raw.grad.abs().sum() > 0

@@ -70,6 +70,7 @@ class LinearSSM(nn.Module):
         cortical_low_rank_rank: int = 0,
         input_coupling: str = "low_rank",
         global_low_rank_rank: int = 0,
+        observation_reliability: bool = False,
     ):
         super().__init__()
         if parameterization not in {"discrete", "continuous"}:
@@ -145,6 +146,16 @@ class LinearSSM(nn.Module):
         else:
             self.register_parameter("global_U", None)
             self.register_parameter("global_V", None)
+
+        # Observation noise ("nugget"): if each observed frame is the state plus white
+        # noise with signal fraction r, the best one-step prediction from it uses r * y.
+        # r is per region and independent of TR, so it transfers across TRs. Starts at
+        # sigmoid(2) = 0.88 so that typical values (~0.6) are reachable in a short run.
+        self.observation_reliability = bool(observation_reliability)
+        if self.observation_reliability:
+            self.reliability_raw = nn.Parameter(torch.full((n_regions,), 2.0))
+        else:
+            self.register_parameter("reliability_raw", None)
 
         if input_coupling == "diagonal":
             # Positive effective input sensitivity; initialized near 0.1.
@@ -248,6 +259,12 @@ class LinearSSM(nn.Module):
         eye = torch.eye(self.n, device=block.device, dtype=torch.bool)
         return block.masked_fill(eye, 0.0)
 
+    def reliability(self) -> torch.Tensor | None:
+        """Per-region signal fraction r in (0,1) of observed frames, or None if off."""
+        if not self.observation_reliability:
+            return None
+        return torch.sigmoid(self.reliability_raw)
+
     def stability_project_(self, rho_max: float = 0.98):
         """Legacy discrete projection only; portable stable-by-design mode needs none."""
         if self.parameterization != "discrete":
@@ -303,9 +320,15 @@ class LinearSSM(nn.Module):
         tr_seconds: float | None,
         dynamics_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Predict x[:, :, 1:] from x[:, :, :-1] and optional drive u."""
+        """Predict x[:, :, 1:] from x[:, :, :-1] and optional drive u.
+
+        With observation_reliability, the previous frame is shrunk by r before the
+        transition (the drive is unchanged)."""
         A_d, B_d = self.step_matrices(tr_seconds, dynamics_mask=dynamics_mask)
-        pred = x[:, :, :-1].transpose(1, 2) @ A_d.T
+        prev = x[:, :, :-1]
+        if self.observation_reliability:
+            prev = prev * self.reliability()[None, :, None]
+        pred = prev.transpose(1, 2) @ A_d.T
         if u is not None:
             if u.shape != x.shape:
                 raise ValueError("u must match x shape [B,R,T]")
