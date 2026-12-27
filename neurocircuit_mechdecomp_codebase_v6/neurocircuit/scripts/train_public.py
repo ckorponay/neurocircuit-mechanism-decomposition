@@ -59,11 +59,13 @@ def fit_public(paths,out,*,atlas="public150",mode="bold",epochs=None,seed=0,
                max_frames=128,max_lag_seconds=6.,map_steps=25,outer_steps=2,
                d_model=24,interaction_dim=8,device="cpu",architecture="v3.5",
                temporal_kernel_size=5,drop_initial_frames=0,lr=None,
-               select_best_epoch=None,within_subcortical_edges=None):
+               select_best_epoch=None,within_subcortical_edges=None,global_low_rank_rank=0):
     """Train on the training subjects and evaluate every run.
 
     epochs, lr, select_best_epoch and within_subcortical_edges default per mode
-    (TRAINING_DEFAULTS); within_subcortical_edges defaults off for cbgtc_v1. With
+    (TRAINING_DEFAULTS); within_subcortical_edges defaults off for cbgtc_v1.
+    global_low_rank_rank > 0 adds a shared all-region low-rank term to the SSM (off by
+    default: ranks 1 and 3 did not improve held-out MSE on Open-fMIND). With
     select_best_epoch, validation runs are scored after every epoch and the saved model
     holds the epoch with the lowest mean validation one-step MSE. Validation runs never
     update the weights.
@@ -83,7 +85,8 @@ def fit_public(paths,out,*,atlas="public150",mode="bold",epochs=None,seed=0,
         select_best_epoch=defaults["select_best_epoch"]
     if within_subcortical_edges is None:
         within_subcortical_edges=defaults["within_subcortical_edges"] and atlas=="public150"
-    if epochs<1 or not np.isfinite(lr) or lr<=0 or map_steps<1 or outer_steps<1:
+    if (epochs<1 or not np.isfinite(lr) or lr<=0 or map_steps<1 or outer_steps<1
+            or global_low_rank_rank<0):
         raise ValueError("Invalid run configuration")
     if drop_initial_frames<0:
         raise ValueError("drop_initial_frames must be >= 0")
@@ -114,7 +117,7 @@ def fit_public(paths,out,*,atlas="public150",mode="bold",epochs=None,seed=0,
         attention_mode="edge_conditioned_sparse",legacy_oldest_first=False,
         ssm_parameterization="continuous",continuous_stability_mode="diagonal_dominant",
         include_systemic_observation=False,input_coupling="diagonal" if v4 else "low_rank",
-        temporal_kernel_size=kernel).to(device)
+        temporal_kernel_size=kernel,global_low_rank_rank=global_low_rank_rank).to(device)
     route=torch.as_tensor(routing,device=device)
     dyn=torch.as_tensor(dynamics,device=device)
     opt=torch.optim.Adam(model.parameters(),lr=lr)
@@ -286,7 +289,8 @@ def fit_public(paths,out,*,atlas="public150",mode="bold",epochs=None,seed=0,
                 max_lag_seconds=max_lag_seconds,d_model=d_model,interaction_dim=interaction_dim,
                 map_steps=map_steps,outer_steps=outer_steps,architecture=architecture,
                 temporal_kernel_size=kernel,input_coupling="diagonal" if v4 else "low_rank",
-                drop_initial_frames=drop_initial_frames,within_subcortical_edges=within_subcortical_edges)
+                drop_initial_frames=drop_initial_frames,within_subcortical_edges=within_subcortical_edges,
+                global_low_rank_rank=global_low_rank_rank)
     torch.save({"model_state_dict":model.state_dict(),"config":config,
                 "selected_epoch":selected_epoch,"roi_ids":ids,
                 "routing_mask":routing,"dynamics_mask":dynamics},out/"model.pt")
@@ -321,6 +325,8 @@ def main():
     p.add_argument("--within-subcortical-edges",action=argparse.BooleanOptionalAction,default=None,
         help="Add within-structure subcortical edges (e.g. striatum-striatum) to the dynamics "
              f"mask; public150 only (default: {by_mode('within_subcortical_edges')})")
+    p.add_argument("--global-low-rank-rank",type=int,default=0,
+        help="Rank of a shared all-region low-rank term in the SSM dynamics (default: 0, off)")
     p.add_argument("--max-frames",type=int,default=128)
     p.add_argument("--drop-initial-frames",type=int,default=0,
         help="Discard this many leading frames per run (non-steady-state/T1 "
@@ -339,7 +345,8 @@ def main():
          seed=a.seed,max_frames=a.max_frames,max_lag_seconds=a.max_lag_seconds,
          map_steps=a.map_steps,outer_steps=a.outer_steps,device=a.device,
          architecture=a.architecture,temporal_kernel_size=a.temporal_kernel_size,
-         drop_initial_frames=a.drop_initial_frames,within_subcortical_edges=a.within_subcortical_edges)
+         drop_initial_frames=a.drop_initial_frames,within_subcortical_edges=a.within_subcortical_edges,
+         global_low_rank_rank=a.global_low_rank_rank)
 
 if __name__=="__main__":
     main()

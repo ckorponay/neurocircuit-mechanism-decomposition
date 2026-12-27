@@ -69,6 +69,7 @@ class LinearSSM(nn.Module):
         n_cortical_regions: int = 0,
         cortical_low_rank_rank: int = 0,
         input_coupling: str = "low_rank",
+        global_low_rank_rank: int = 0,
     ):
         super().__init__()
         if parameterization not in {"discrete", "continuous"}:
@@ -91,9 +92,10 @@ class LinearSSM(nn.Module):
         self.cortical_low_rank_rank = int(cortical_low_rank_rank)
         if self.n_cortical_regions < 0 or self.n_cortical_regions > self.n:
             raise ValueError("n_cortical_regions must be in [0,n_regions]")
-        if self.cortical_low_rank_rank < 0:
-            raise ValueError("cortical_low_rank_rank must be >= 0")
-        if self.cortical_low_rank_rank and (
+        self.global_low_rank_rank = int(global_low_rank_rank)
+        if self.cortical_low_rank_rank < 0 or self.global_low_rank_rank < 0:
+            raise ValueError("low-rank ranks must be >= 0")
+        if (self.cortical_low_rank_rank or self.global_low_rank_rank) and (
             parameterization != "continuous" or continuous_stability_mode != "diagonal_dominant"
         ):
             raise ValueError(
@@ -128,6 +130,21 @@ class LinearSSM(nn.Module):
         else:
             self.register_parameter("cortical_U", None)
             self.register_parameter("cortical_V", None)
+
+        if self.global_low_rank_rank > 0:
+            # Shared component over all regions. Column 0 of V starts as the global
+            # mean and U starts at zero, so A_c is unchanged at initialization and no
+            # draw from the global RNG is made (other parameters initialize as before).
+            # Further columns use a fixed local generator.
+            rg = self.global_low_rank_rank
+            V0 = torch.randn(n_regions, rg, generator=torch.Generator().manual_seed(0))
+            V0 = V0 / V0.norm(dim=0, keepdim=True)
+            V0[:, 0] = 1.0 / n_regions ** 0.5
+            self.global_U = nn.Parameter(torch.zeros(n_regions, rg))
+            self.global_V = nn.Parameter(V0)
+        else:
+            self.register_parameter("global_U", None)
+            self.register_parameter("global_V", None)
 
         if input_coupling == "diagonal":
             # Positive effective input sensitivity; initialized near 0.1.
@@ -200,6 +217,8 @@ class LinearSSM(nn.Module):
             cblock = cblock.masked_fill(ceye, 0.0)
             off = off.clone()
             off[:nc, :nc] = off[:nc, :nc] + cblock
+        if self.global_low_rank_rank > 0:
+            off = off + self.global_low_rank_matrix()
 
         # Strict row diagonal dominance with negative diagonal guarantees all
         # Gershgorin discs lie in the open left half-plane, including the
@@ -218,6 +237,15 @@ class LinearSSM(nn.Module):
         eye = torch.eye(
             self.n_cortical_regions, device=block.device, dtype=torch.bool
         )
+        return block.masked_fill(eye, 0.0)
+
+    def global_low_rank_matrix(self) -> torch.Tensor | None:
+        """Return the shared all-region A component (target x source) before diagonal
+        stabilization; like the cortical block, it bypasses the anatomical mask."""
+        if self.global_low_rank_rank <= 0:
+            return None
+        block = self.global_U @ self.global_V.T
+        eye = torch.eye(self.n, device=block.device, dtype=torch.bool)
         return block.masked_fill(eye, 0.0)
 
     def stability_project_(self, rho_max: float = 0.98):

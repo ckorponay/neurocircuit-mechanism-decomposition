@@ -134,6 +134,15 @@ AR(1). To reproduce a run made with the earlier defaults, pass `--lr 1e-4
 keeps lr 1e-4, 2 epochs, the last epoch and the original masks: these settings
 are untested there, and every neural-mode epoch also runs E-step inference.
 
+**Optional global component.** `--global-low-rank-rank K` adds a learned rank-K
+term over all regions to the SSM dynamics, like the cortical low-rank block but
+across the whole graph. It starts as the global mean with zero gain, so the
+initial model is unchanged. It is off by default. In the same cross-validation,
+ranks 1 and 3 changed held-out MSE by less than 0.1%. The Transformer routing
+still added 1.2% on top of it, yet the routed drive remained almost one shared
+signal (its first component carried 92% of the drive's variance), so read
+routing weights as region-specific influence with caution.
+
 ## 4. Optional parcel-level RAPIDTIDE and rsHRF
 
 For the pre-parcellated corpus, the native RAPIDTIDE text input supports

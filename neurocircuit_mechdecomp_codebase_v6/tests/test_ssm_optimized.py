@@ -68,3 +68,28 @@ def test_low_rank_cortical_dynamics_receive_gradients():
     assert ssm.cortical_V.grad is not None
     assert ssm.cortical_U.grad.abs().sum().item() > 0
     assert ssm.cortical_V.grad.abs().sum().item() > 0
+
+
+def test_global_low_rank_block_starts_inert_crosses_mask_and_stays_stable():
+    import pytest
+    R = 6
+    kw = dict(parameterization="continuous", continuous_stability_mode="diagonal_dominant")
+    mask = torch.zeros(R, R, dtype=torch.bool)
+    mask[0, 1] = True
+    torch.manual_seed(0); plain = LinearSSM(R, **kw)
+    torch.manual_seed(0); ssm = LinearSSM(R, global_low_rank_rank=2, **kw)
+    # Inert at initialization and no RNG draws: shared parameters and A_c are unchanged.
+    for k, v in plain.state_dict().items():
+        assert torch.equal(v, ssm.state_dict()[k])
+    assert torch.equal(plain.effective_A_continuous(mask), ssm.effective_A_continuous(mask))
+    assert torch.allclose(ssm.global_V[:, 0], torch.full((R,), R ** -0.5))
+    with torch.no_grad():
+        ssm.global_U.fill_(2.0)  # strong coupling to the shared component
+    A = ssm.effective_A_continuous(mask)
+    assert A[3, 4] != 0 and not mask[4, 3]  # bypasses the anatomical mask
+    assert torch.linalg.eigvals(A).real.max().item() < 0
+    ssm.effective_A_continuous(mask).sum().backward()
+    assert ssm.global_U.grad.abs().sum() > 0 and ssm.global_V.grad.abs().sum() > 0
+    with pytest.raises(ValueError):
+        LinearSSM(R, parameterization="continuous", continuous_stability_mode="projected",
+                  global_low_rank_rank=1)

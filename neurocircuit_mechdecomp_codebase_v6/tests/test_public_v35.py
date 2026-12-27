@@ -324,3 +324,17 @@ def test_within_subcortical_edges(tmp_path):
     assert np.array_equal(torch.load(tmp_path/"off"/"model.pt",weights_only=False)["dynamics_mask"],dyn)
     with pytest.raises(ValueError,match="public150"):
         fit_public(paths,tmp_path/"bad",atlas="cbgtc_v1",within_subcortical_edges=True,**kw)
+
+
+def test_global_low_rank_flag(tmp_path):
+    torch.set_num_threads(1)
+    paths=[save_run(tmp_path/f"run-{i}.npz",r) for i,r in enumerate(records())]
+    kw=dict(epochs=1,max_frames=30,max_lag_seconds=2,d_model=8,interaction_dim=4)
+    rep=fit_public(paths,tmp_path/"g",global_low_rank_rank=2,**kw)
+    state=torch.load(tmp_path/"g"/"model.pt",weights_only=False)["model_state_dict"]
+    assert rep["config"]["global_low_rank_rank"]==2 and state["ssm.global_U"].shape==(150,2)
+    base=fit_public(paths,tmp_path/"base",**kw)  # default: off, no extra parameters
+    assert base["config"]["global_low_rank_rank"]==0
+    assert "ssm.global_U" not in torch.load(tmp_path/"base"/"model.pt",weights_only=False)["model_state_dict"]
+    with pytest.raises(ValueError):
+        fit_public(paths,tmp_path/"bad",global_low_rank_rank=-1,**kw)
