@@ -361,6 +361,17 @@ def test_fit_public_with_learned_pooling(tmp_path):
     for x, y in zip(a["runs"], b["runs"]):
         assert y["dynamics_mse"] == pytest.approx(x["dynamics_mse"], rel=1e-4)
         assert y["pooled_input_correlation"] == pytest.approx(1, abs=1e-5)
+    # Statistics from earlier frames only keep both guarantees.
+    c = fit_public(paths, tmp_path / "past_tiny", parcel_pooling="learned-dynamic", past_voxel_stats=4, **tiny)
+    assert c["config"]["past_voxel_stats"] == 4
+    for x, y in zip(a["runs"], c["runs"]):
+        assert all(x[k] == y[k] for k in baselines)
+        assert y["dynamics_mse"] == pytest.approx(x["dynamics_mse"], rel=1e-4)
+    fit_public(paths, tmp_path / "past", parcel_pooling="learned", past_voxel_stats=4, **kw)
+    for bad in ({"past_voxel_stats": 4}, {"parcel_pooling": "gm", "past_voxel_stats": 4},
+                {"parcel_pooling": "learned", "past_voxel_stats": -1}):
+        with pytest.raises(ValueError, match="past_voxel_stats"):
+            fit_public(paths, tmp_path / "bad_past", **bad, **kw)
     with pytest.raises(ValueError, match="BOLD"):
         fit_public(paths, tmp_path / "neural", mode="neural", parcel_pooling="learned", **kw)
     with pytest.raises(ValueError, match="parcel_pooling"):
@@ -402,3 +413,74 @@ def test_fit_public_with_gray_matter_pooling(tmp_path):
         save_voxels(voxel_path(p), replace(load_voxels(voxel_path(p)), features={}))
     with pytest.raises(ValueError, match="gray-matter"):
         fit_public(paths, tmp_path / "no_gm", parcel_pooling="gm", **kw)
+
+
+def _autocorrelated_voxels(rng, per_parcel=(5, 8, 6, 7), frames=50):
+    """ParcelVoxels whose voxels share a slow parcel signal, around very different baselines."""
+    from neurocircuit.data.voxels import ParcelVoxels
+    parcel = np.repeat(np.arange(len(per_parcel)), per_parcel)
+    V = len(parcel)
+    shared = np.cumsum(rng.normal(size=(len(per_parcel), frames)), 1) * .3
+    noise = np.zeros((V, frames))
+    for t in range(1, frames):
+        noise[:, t] = .5 * noise[:, t - 1] + rng.normal(size=V)
+    y = (rng.uniform(500, 1500, (V, 1)) + rng.uniform(.5, 2, (V, 1)) * shared[parcel]
+         + rng.uniform(.5, 3, (V, 1)) * noise)
+    return ParcelVoxels(y.astype(np.float32), parcel, rng.uniform(.5, 1.5, V).astype(np.float32),
+                        [f"C_{i}" for i in range(len(per_parcel))], rng.integers(0, 20, (V, 3)), np.eye(4),
+                        {"gm": rng.uniform(size=V).astype(np.float32)})
+
+
+def test_past_voxel_stats_are_the_statistics_of_earlier_frames():
+    import torch
+    from neurocircuit.models.voxel_pooling import COMPUTED_FEATURES, pooling_inputs
+    pv = _autocorrelated_voxels(np.random.default_rng(0))
+    k, start, stop = 7, 2, 50
+    past, names = pooling_inputs(pv, slice(start, stop), stats_every=k)
+    blocks = -(-(stop - start) // k)
+    assert past["features"].shape == (len(pv.parcel), blocks, len(names))
+    assert torch.equal(past["block"], torch.arange(stop - start) // k)
+    signal = [names.index(c) for c in COMPUTED_FEATURES if c != "centroid_distance"]
+    static = [j for j in range(len(names)) if j not in signal]
+    whole, _ = pooling_inputs(pv, slice(start, stop))
+    # The first block has no earlier frames: no signal statistics, no per-frame scale.
+    assert torch.all(past["features"][:, 0, signal] == 0) and torch.isinf(past["scale"][:, 0]).all()
+    for b in range(blocks):
+        assert torch.allclose(past["features"][:, b, static], whole["features"][:, static], atol=1e-6)
+    for b in range(1, blocks):
+        prefix, _ = pooling_inputs(pv, slice(start, start + b * k))
+        assert torch.allclose(past["features"][:, b], prefix["features"], atol=1e-4)
+        assert torch.allclose(past["scale"][:, b], prefix["scale"], rtol=1e-5)
+        # Voxels are centred on the first frame, so the offset is the prefix mean minus it.
+        y = pv.voxels[:, start:start + b * k].astype(np.float64)
+        assert np.allclose(past["offset"][:, b].numpy() + y[:, 0], y.mean(1), rtol=1e-6)
+    with pytest.raises(ValueError, match="stats_every"):
+        pooling_inputs(pv, slice(start, stop), stats_every=2)
+
+
+def test_past_voxel_stats_never_look_ahead():
+    import torch
+    from dataclasses import replace
+    from neurocircuit.models.voxel_pooling import LearnedParcelPooling, pooling_inputs
+    rng = np.random.default_rng(1)
+    pv = _autocorrelated_voxels(rng)
+    torch.manual_seed(0)
+
+    def run(pool, voxels, every, weights=False):
+        tensors = pooling_inputs(replace(pv, voxels=voxels.astype(np.float32)), slice(0, 50), stats_every=every)[0]
+        with torch.no_grad():
+            return pool.weights(**tensors) if weights else pool(**tensors)
+
+    for dynamic in (False, True):
+        pool = LearnedParcelPooling(len(pv.roi_ids), 6, dynamic=dynamic)
+        with torch.no_grad():
+            for prm in pool.parameters():
+                prm.normal_(0, .5)
+        base = run(pool, pv.voxels, 7)
+        for s in (1, 7, 10, 30, 45):  # block starts and frames inside blocks
+            later = pv.voxels.copy()
+            later[:, s:] += rng.normal(0, 5, later[:, s:].shape)
+            assert torch.equal(run(pool, later, 7)[:, :s], base[:, :s])
+            # Statistics of the whole run would have changed the weights of earlier frames.
+            w0, w1 = run(pool, pv.voxels, 0, True), run(pool, later, 0, True)
+            assert not torch.allclose(w1[:, :s] if dynamic else w1, w0[:, :s] if dynamic else w0)

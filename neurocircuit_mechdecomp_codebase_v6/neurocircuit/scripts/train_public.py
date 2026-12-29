@@ -50,10 +50,10 @@ RIDGE_GRID=(1e-3,3e-3,1e-2,3e-2,1e-1,3e-1,1.,3.)
 # per-voxel weights or weights that also change every frame. All but mean read the voxels
 # saved by prepare_public bids --save-voxels. Targets stay the stored parcel series.
 # In a 5-fold participant cross-validation on 40 AOMIC participants (two TRs), held-out
-# one-step MSE fell by 1.0% with gm and by 3.8% with learned (lower for all 40; 2.6% when
-# the voxel features came only from earlier frames, see docs/PUBLIC_DATA_V3_5.md).
-# learned-dynamic was no better than learned. Off by default: they need voxelwise
-# derivatives, which Open-fMIND does not share.
+# one-step MSE fell by 1.0% with gm and by 3.8% with learned (lower for all 40), or by
+# 2.5% when learned used voxel statistics from earlier frames only (--past-voxel-stats
+# 30; see docs/PUBLIC_DATA_V3_5.md). learned-dynamic was no better than learned. Off by
+# default: they need voxelwise derivatives, which Open-fMIND does not share.
 PARCEL_POOLING=("mean","gm","learned","learned-dynamic")
 
 
@@ -77,7 +77,7 @@ def fit_public(paths,out,*,atlas="public150",mode="bold",epochs=None,seed=0,
                d_model=24,interaction_dim=8,device="cpu",architecture="v3.5",
                temporal_kernel_size=5,drop_initial_frames=0,lr=None,
                select_best_epoch=None,within_subcortical_edges=None,global_low_rank_rank=0,
-               parcel_pooling="mean"):
+               parcel_pooling="mean",past_voxel_stats=0.):
     """Train on the training subjects and evaluate every run.
 
     epochs, lr, select_best_epoch, within_subcortical_edges and max_frames default per mode
@@ -93,12 +93,19 @@ def fit_public(paths,out,*,atlas="public150",mode="bold",epochs=None,seed=0,
     voxel of a cortical parcel by its stored gray-matter fraction; "learned" learns the
     weights with the model, starting from the run's own parcels; "learned-dynamic" also
     lets them change every frame. Predictions are still scored against the stored parcel
-    series, so metrics and baselines stay comparable with "mean".
+    series, so metrics and baselines stay comparable with "mean". The learned modes'
+    voxel statistics summarize the whole run, including the frames being predicted;
+    past_voxel_stats > 0 (seconds) instead computes them from earlier frames only,
+    updated every past_voxel_stats seconds (see voxel_pooling.pooling_inputs).
     """
     if parcel_pooling not in PARCEL_POOLING:
         raise ValueError(f"parcel_pooling must be one of {PARCEL_POOLING}")
     if parcel_pooling!="mean" and mode!="bold":
         raise ValueError("Voxel-based parcel pooling is only defined for BOLD mode")
+    if not np.isfinite(past_voxel_stats) or past_voxel_stats<0:
+        raise ValueError("past_voxel_stats must be >= 0 seconds")
+    if past_voxel_stats and parcel_pooling not in ("learned","learned-dynamic"):
+        raise ValueError("past_voxel_stats applies to learned parcel pooling only")
     if architecture not in ("v3.5","v4") or temporal_kernel_size < 1:
         raise ValueError("Invalid architecture or temporal kernel")
     v4=architecture=="v4"
@@ -171,7 +178,8 @@ def fit_public(paths,out,*,atlas="public150",mode="bold",epochs=None,seed=0,
         from neurocircuit.data.voxels import load_voxels,voxel_path
         from neurocircuit.models.voxel_pooling import LearnedParcelPooling,pooling_inputs
         for p,r,w in zip(paths,records,windows):
-            tensors,names=pooling_inputs(load_voxels(voxel_path(p),r),w,device)
+            every=max(3,int(round(past_voxel_stats/r.tr_seconds))) if past_voxel_stats else 0
+            tensors,names=pooling_inputs(load_voxels(voxel_path(p),r),w,device,stats_every=every)
             if feature_names not in (None,names):
                 raise ValueError(f"Voxel features differ between runs: {feature_names} vs {names}")
             feature_names=names
@@ -377,7 +385,8 @@ def fit_public(paths,out,*,atlas="public150",mode="bold",epochs=None,seed=0,
                 map_steps=map_steps,outer_steps=outer_steps,architecture=architecture,
                 temporal_kernel_size=kernel,input_coupling="diagonal" if v4 else "low_rank",
                 drop_initial_frames=drop_initial_frames,within_subcortical_edges=within_subcortical_edges,
-                global_low_rank_rank=global_low_rank_rank,parcel_pooling=parcel_pooling)
+                global_low_rank_rank=global_low_rank_rank,parcel_pooling=parcel_pooling,
+                past_voxel_stats=past_voxel_stats)
     checkpoint={"model_state_dict":model.state_dict(),"config":config,
                 "selected_epoch":selected_epoch,"roi_ids":ids,
                 "routing_mask":routing,"dynamics_mask":dynamics}
@@ -426,6 +435,11 @@ def main():
              "parcels (gm), learned per voxel (learned), or learned and changing every frame "
              "(learned-dynamic). Predictions are still scored against the stored parcels "
              "(default: mean)")
+    p.add_argument("--past-voxel-stats",type=float,default=0.,metavar="SECONDS",
+        help="Learned pooling only: compute each frame's voxel statistics from earlier "
+             "frames only, updated every SECONDS (e.g. 30), so no input looks ahead; the "
+             "first SECONDS of a run get none. 0 (default): from the whole run, including "
+             "the frames being predicted")
     p.add_argument("--max-frames",type=int,default=None,
         help=f"Frames kept per run, 0 for the whole run (default: {by_mode('max_frames')})")
     p.add_argument("--drop-initial-frames",type=int,default=0,
@@ -446,7 +460,8 @@ def main():
          map_steps=a.map_steps,outer_steps=a.outer_steps,device=a.device,
          architecture=a.architecture,temporal_kernel_size=a.temporal_kernel_size,
          drop_initial_frames=a.drop_initial_frames,within_subcortical_edges=a.within_subcortical_edges,
-         global_low_rank_rank=a.global_low_rank_rank,parcel_pooling=a.parcel_pooling)
+         global_low_rank_rank=a.global_low_rank_rank,parcel_pooling=a.parcel_pooling,
+         past_voxel_stats=a.past_voxel_stats)
 
 if __name__=="__main__":
     main()

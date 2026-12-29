@@ -305,11 +305,21 @@ of each cortical parcel's voxels (the weights of `--voxel-weights gm`;
 subcortical parcels unchanged), also scored against the stored parcels. Every
 mode but `mean` needs BOLD mode and a companion file for every run: `gm` needs
 its gray-matter fractions, the learned modes the same features in every run.
-The learned modes hold every run's voxels in memory (peak 4.1 GB for the 40
-AOMIC runs below and 6.2 GB with `learned-dynamic`, against about 2 GB for
-`mean` and `gm`). Their features summarize the whole retained run, including
-the frames being predicted, which measurably helps them (below), so this is
-retrospective analysis, not online forecasting.
+The learned modes hold every run's voxels in memory: peak 4.4 GB for the 40
+AOMIC runs below, against about 2 GB for `mean` and `gm`. An epoch also takes
+7% longer than with `mean`. With `learned-dynamic` the figures are 6.3 GB and
+42%. The pooling adds 1,361 parameters to the model's 27,047.
+
+By default the learned modes' signal features summarize the whole retained run,
+including the frames being predicted, and that measurably helps them (below).
+`--past-voxel-stats SECONDS` computes them from earlier frames only. Frames go
+in blocks of SECONDS, and each block gets the statistics of every frame before
+it. The first block has no earlier frames, so tissue fractions and position
+alone weight it. Every frame is still scored, so results compare directly with
+the other modes. With `--past-voxel-stats 30` an epoch takes 25% longer than
+with `mean`, and the peak is 5.2 GB. Like every mode, it still z-scores each
+run over the whole run, so this is retrospective analysis, not online
+forecasting.
 
 **Voxel weighting results.** A 5-fold participant cross-validation on the 40
 AOMIC participants above (resting state, TR 0.75 s and 2 s; `fit_public`
@@ -322,15 +332,17 @@ plain parcels:
 | `--parcel-pooling gm` | 0.670 | 1.0% (0.8 to 1.3) | 39 of 40 |
 | `--parcel-pooling learned` | 0.652 | 3.8% (3.4 to 4.2) | 40 of 40 |
 | `--parcel-pooling learned-dynamic` | 0.652 | 3.7% (3.3 to 4.1) | 40 of 40 |
+| `--parcel-pooling learned --past-voxel-stats 30` | 0.661 | 2.5% (2.1 to 2.9) | 39 of 40 |
 
 - The learned weights helped at both TRs (3.1% at 0.75 s, 4.4% at 2 s), most
   in cortex (5.7%), by 1.1-1.5% in striatum, thalamus, hippocampus and
   amygdala, and by 0.2% in pallidum.
-- Up to a third of the learned gain relies on features that summarize the
-  predicted frames. With features from the first half of each held-out run
-  only, the second half improved by 2.6% (2.1 to 3.1) instead of 3.9%. With
-  features from the second half only, it improved by 4.5%. The `gm` weights
-  are anatomical, so they cannot look ahead.
+- About a third of the learned gain relies on features that summarize the
+  predicted frames. With `--past-voxel-stats 30`, which never looks ahead, the
+  gain was 2.5% instead of 3.8% (1.9% at 0.75 s, 2.9% at 2 s; 3.8% in cortex).
+  Its MSE was still 1.4% (1.2 to 1.7) lower than with `gm`, for 38 of 40
+  participants.
+  The `gm` weights are anatomical, so they cannot look ahead.
 - Per-frame weights added nothing: their learned per-frame terms stayed near
   zero.
 - In cortex the learned weights put 72% of each parcel's weight on voxels that
