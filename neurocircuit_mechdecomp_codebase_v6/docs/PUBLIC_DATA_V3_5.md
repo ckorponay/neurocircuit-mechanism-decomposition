@@ -221,6 +221,31 @@ python -m neurocircuit.scripts.train_public --runs public_runs/openneuro \
   --out-dir public_results/openneuro_bold --mode bold --atlas cbgtc_v1
 ```
 
+**public150 from fMRIPrep derivatives.** Open-fMIND supplies public150 only as
+already averaged parcel series. To extract the same 150 regions from voxelwise
+derivatives in fMRIPrep's default template, build the label image once with
+`bash scripts/build_public150_fmriprep.sh`. It downloads checksum-verified
+TemplateFlow Schaefer2018 and Tian S3 files that are defined in
+MNI152NLin2009cAsym, so nothing is warped between templates. Then run:
+
+```bash
+python -m neurocircuit.scripts.prepare_public bids \
+  --derivatives /path/to/fmriprep --space MNI152NLin2009cAsym \
+  --atlas atlases/public150/public150_MNI152NLin2009cAsym_dseg.nii.gz \
+  --roi-map atlases/public150/public150_labels.tsv \
+  --dataset dsXXXXXX --task rest --out-dir public_runs/openneuro150
+```
+
+These runs train with `--atlas public150`. Orbitofrontal and temporal-pole
+parcels often fall partly outside fMRIPrep's BOLD brain mask because of
+susceptibility dropout. If extraction stops on their coverage, lower
+`--min-coverage` rather than dropping the mask; 0.4 kept all 150 parcels on
+AOMIC PIOP1 and PIOP2 (ds002785, ds002790). Do not pool these runs with
+Open-fMIND's. For the same AOMIC participants their parcel series correlated
+0.89-0.92 (median over parcels) with Open-fMIND's, which used fMRIPrep 25.2.3,
+2 mm output and nilearn's label averaging (the AOMIC derivatives are fMRIPrep
+1.4.1 at 3 mm).
+
 The extraction validates template name, ROI coverage, affine/resampling grid,
 brain mask when present, and sidecar/header TR. NIfTI extraction currently
 holds a run in memory; it is intended for pilots, not a UKB-scale batch job.
