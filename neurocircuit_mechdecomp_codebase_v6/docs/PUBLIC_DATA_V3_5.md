@@ -246,6 +246,24 @@ Open-fMIND's. For the same AOMIC participants their parcel series correlated
 2 mm output and nilearn's label averaging (the AOMIC derivatives are fMRIPrep
 1.4.1 at 3 mm).
 
+**Optional gray-matter weighting.** By default a parcel is the plain mean of
+its covered voxels. `--voxel-weights gm` instead weights every voxel of a
+cortical parcel by its gray-matter fraction, so a voxel with twice another's
+gray matter counts twice as much. The fraction comes from the subject's own
+fMRIPrep tissue map (`label-GM_probseg` in `--space`), averaged over each BOLD
+voxel's footprint. This down-weights voxels that are mostly CSF or white
+matter: at 3 mm the average AOMIC cortical voxel was about 50% gray matter, 25%
+CSF and 20% white matter. Subcortical parcels stay plain means, because T1
+tissue segmentation calls most of the thalamus (mean gray-matter fraction 0.23)
+and nearly all of the pallidum (0.03) white matter, so weighting would reduce
+them to a few edge voxels. The flag needs fMRIPrep's anatomical outputs in the
+same template and stops if the map is missing, ambiguous or in another space.
+Each run's metadata records the map, every parcel's mean weight and its Kish
+effective voxel fraction (about 0.86 in cortex). On AOMIC, gray-matter weighted
+cortical parcels correlated 0.994 (median) with plain means. A model's MSE on
+weighted runs is not comparable with its MSE on plain runs, because the targets
+differ.
+
 The extraction validates template name, ROI coverage, affine/resampling grid,
 brain mask when present, and sidecar/header TR. NIfTI extraction currently
 holds a run in memory; it is intended for pilots, not a UKB-scale batch job.

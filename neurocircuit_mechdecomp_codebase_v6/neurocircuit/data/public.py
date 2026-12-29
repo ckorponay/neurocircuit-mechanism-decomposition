@@ -83,9 +83,49 @@ def entity(path, key):
     return m.group(1) if m else None
 
 
+def average_onto_grid(img, affine, ijk):
+    """Mean of a 3D map over the footprint of each voxel ijk [N,3] of the grid `affine`.
+
+    The map is read as piecewise-constant voxels at a regular supersampled grid inside
+    each target voxel (at least two samples per map voxel along every axis), so a 1 mm
+    tissue map gives each 3 mm BOLD voxel its partial-volume fraction instead of the
+    value at its centre. On an identical grid it returns the map values unchanged.
+    Samples outside the map count as 0.
+    """
+    data = np.asarray(img.dataobj, dtype=np.float32)
+    if data.ndim != 3:
+        raise ValueError("Voxel map must be a 3D image")
+    to_map = np.linalg.inv(img.affine) @ affine
+    # Target voxel edges measured in map voxels set the samples needed per axis.
+    counts = [max(1, int(np.ceil(2 * np.linalg.norm(to_map[:3, ax]) - 1e-6))) for ax in range(3)]
+    offsets = [(np.arange(n) + .5) / n - .5 for n in counts]
+    grid = np.stack(np.meshgrid(*offsets, indexing="ij"), -1).reshape(-1, 3)
+    ijk = np.asarray(ijk, dtype=np.float64)
+    total = np.zeros(len(ijk))
+    for o in grid:
+        # Nearest map voxel: voxel k spans [k - 0.5, k + 0.5) in map coordinates.
+        idx = np.floor((ijk + o) @ to_map[:3, :3].T + to_map[:3, 3] + .5).astype(np.int64)
+        inside = np.all((idx >= 0) & (idx < data.shape), axis=1)
+        total[inside] += data[tuple(idx[inside].T)]
+    return total / len(grid)
+
+
+def template_entity(path):
+    """Template named by a BIDS space- or TemplateFlow tpl- filename entity, if any."""
+    return entity(path, "space") or entity(path, "tpl")
+
+
 def extract_bids_run(bold, atlas, roi_map, *, dataset, atlas_space,
-                     sidecar=None, brain_mask=None, min_coverage=.8, tr=None):
-    """Read an already preprocessed volume, not raw BIDS. No cross-template warp."""
+                     sidecar=None, brain_mask=None, min_coverage=.8, tr=None,
+                     voxel_weights=None, weighted_rois=None):
+    """Read an already preprocessed volume, not raw BIDS. No cross-template warp.
+
+    Each parcel is the mean of its covered voxels. With `voxel_weights`, a 3D map in
+    the same template (e.g. the subject's fMRIPrep label-GM_probseg), parcels listed in
+    `weighted_rois` (default: all) become weighted means: each voxel counts in
+    proportion to the map's partial-volume average over that voxel, so a voxel with
+    twice the gray-matter fraction of another counts twice as much.
+    """
     import nibabel as nib
     from nibabel.processing import resample_from_to
     bold = Path(bold)
@@ -114,7 +154,20 @@ def extract_bids_run(bold, atlas, roi_map, *, dataset, atlas_space,
         if mask.shape != img.shape[:3] or not np.allclose(mask.affine,img.affine):
             raise ValueError("Brain mask grid mismatch")
         covered &= np.asarray(mask.dataobj) > 0
-    means, fractions = [], []
+    weighted = set(ids if weighted_rois is None else weighted_rois)
+    weights = None
+    if voxel_weights is not None:
+        if template_entity(voxel_weights) != atlas_space:
+            raise ValueError("Voxel weight map must name the BOLD template in a space- or tpl- "
+                             "entity; a native/T1w-space map would be misaligned")
+        if weighted - set(ids):
+            raise ValueError(f"Unknown weighted ROIs: {sorted(weighted - set(ids))[:5]}")
+        needed = np.argwhere(covered & np.isin(a, [l for n, l in zip(ids, labels) if n in weighted]))
+        weights = np.zeros(img.shape[:3], np.float64)
+        weights[tuple(needed.T)] = average_onto_grid(nib.load(str(voxel_weights)), img.affine, needed)
+        if not np.isfinite(weights).all() or weights.min() < 0:
+            raise ValueError("Voxel weights must be finite and nonnegative")
+    means, fractions, weight_mean, effective = [], [], [], []
     native = np.asarray(original.dataobj)
     native_volume = abs(np.linalg.det(original.affine[:3,:3]))
     target_volume = abs(np.linalg.det(img.affine[:3,:3]))
@@ -128,7 +181,18 @@ def extract_bids_run(bold, atlas, roi_map, *, dataset, atlas_space,
         fractions.append(float(fraction))
         if fraction < min_coverage or not good.any():
             raise ValueError(f"{name}: insufficient BOLD coverage ({fraction:.1%})")
-        means.append(b[good].mean(axis=0))
+        if weights is None or name not in weighted:
+            means.append(b[good].mean(axis=0))
+            weight_mean.append(None)
+            effective.append(None)
+            continue
+        w = weights[good]
+        if w.sum() <= 1e-6 * w.size:
+            raise ValueError(f"{name}: its covered voxels carry no weight in {voxel_weights}")
+        means.append(w @ b[good] / w.sum())
+        weight_mean.append(float(w.mean()))
+        # Kish effective sample size as a fraction of the voxel count.
+        effective.append(float(w.sum()**2 / (w.size * (w**2).sum())))
     sidecar = Path(sidecar) if sidecar else bold.with_name(bold.name.removesuffix(".nii.gz").removesuffix(".nii")+".json")
     meta = json.loads(sidecar.read_text()) if sidecar.exists() else {}
     header_tr = float(img.header.get_zooms()[3])
@@ -141,10 +205,14 @@ def extract_bids_run(bold, atlas, roi_map, *, dataset, atlas_space,
         raise ValueError("NIfTI and BIDS TR disagree")
     stem = "_".join(part for part in bold.name.removesuffix(".nii.gz").split("_")
                     if not part.startswith(("space-","res-","desc-")) and part!="bold")
+    meta = {"source":"bids_derivative","path":str(bold),"space":atlas_space,
+            "atlas":str(atlas),"coverage":fractions,"processing":"unregressed_derivative",
+            "parcel_weighting":"uniform"}
+    if weights is not None:
+        meta.update(parcel_weighting="voxel_map", voxel_weights=str(voxel_weights),
+                    weight_mean=weight_mean, weight_effective_fraction=effective)
     return TimeseriesRecord(entity(bold,"sub"),entity(bold,"ses") or "none",stem,
-        dataset,resolved,np.asarray(means,np.float32),ids,metadata={
-            "source":"bids_derivative","path":str(bold),"space":atlas_space,
-            "atlas":str(atlas),"coverage":fractions,"processing":"unregressed_derivative"})
+        dataset,resolved,np.asarray(means,np.float32),ids,metadata=meta)
 
 
 def motion_qc(rec, confounds, *, regress=False, max_fd_fraction=None):
