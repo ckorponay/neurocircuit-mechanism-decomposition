@@ -239,8 +239,9 @@ python -m neurocircuit.scripts.prepare_public bids \
 These runs train with `--atlas public150`. Orbitofrontal and temporal-pole
 parcels often fall partly outside fMRIPrep's BOLD brain mask because of
 susceptibility dropout. If extraction stops on their coverage, lower
-`--min-coverage` rather than dropping the mask; 0.4 kept all 150 parcels on
-AOMIC PIOP1 and PIOP2 (ds002785, ds002790). Do not pool these runs with
+`--min-coverage` rather than dropping the mask; 0.35 kept all 150 parcels for
+the first 20 participants of AOMIC PIOP1 and PIOP2 (ds002785, ds002790), whose
+lowest coverage was 39% (left orbitofrontal cortex). Do not pool these runs with
 Open-fMIND's. For the same AOMIC participants their parcel series correlated
 0.89-0.92 (median over parcels) with Open-fMIND's, which used fMRIPrep 25.2.3,
 2 mm output and nilearn's label averaging (the AOMIC derivatives are fMRIPrep
@@ -262,7 +263,91 @@ Each run's metadata records the map, every parcel's mean weight and its Kish
 effective voxel fraction (about 0.86 in cortex). On AOMIC, gray-matter weighted
 cortical parcels correlated 0.994 (median) with plain means. A model's MSE on
 weighted runs is not comparable with its MSE on plain runs, because the targets
-differ.
+differ. To weight only the model's input and keep plain parcels as targets, use
+`--save-voxels` and `train_public --parcel-pooling gm` instead (next paragraph).
+
+**Optional learned voxel weighting.** `--save-voxels` also writes the time
+series of every voxel behind a run's parcels to `<out-dir>/run-NNNNN/voxels.npz`
+(about 40-75 MB per AOMIC run), with each voxel's gray-matter, white-matter and
+CSF fractions when fMRIPrep wrote tissue maps in `--space`. With
+`--motion-regress`, the voxels get the same regression as the parcels, so they
+still average to the stored parcel series; training checks this. Then:
+
+```bash
+python -m neurocircuit.scripts.train_public --runs public_runs/openneuro150 \
+  --atlas public150 --parcel-pooling learned --out-dir public_results/learned_pooling
+```
+
+This feeds the model a learned weighted average of each parcel's voxels instead
+of the stored parcel series. A voxel's weight is a softmax, within its parcel,
+of a score computed from its features. The features are the tissue fractions,
+temporal SNR, the voxel's SD relative to the parcel's median voxel, its lag-1
+autocorrelation, its correlation with the parcel series and its distance from
+the parcel centroid, each standardized over the run's voxels. The score comes
+from a small network shared by all regions plus a per-region linear term.
+`--parcel-pooling learned-dynamic` also lets the weights change every frame:
+a voxel's weight then also depends on how far its value in that frame is from
+its parcel's consensus, so outlying voxels can be down-weighted (or
+up-weighted) frame by frame. The pooling is trained with the model on the same
+one-step prediction loss. Two safeguards keep results comparable with the
+default:
+
+- All learned terms start at zero, so the initial input is exactly the stored
+  parcel series.
+- Predictions are still scored against the stored parcel series. If the
+  pooling also set its own target, it could make that target easier to predict
+  (for instance by smoothing it) without predicting the brain any better.
+  Because the target is fixed, MSE and the AR(1) and VAR(1) baselines mean the
+  same as with `--parcel-pooling mean`.
+
+`--parcel-pooling gm` instead feeds the model the gray-matter-weighted average
+of each cortical parcel's voxels (the weights of `--voxel-weights gm`;
+subcortical parcels unchanged), also scored against the stored parcels. Every
+mode but `mean` needs BOLD mode and a companion file for every run: `gm` needs
+its gray-matter fractions, the learned modes the same features in every run.
+The learned modes hold every run's voxels in memory (peak 4.1 GB for the 40
+AOMIC runs below and 6.2 GB with `learned-dynamic`, against about 2 GB for
+`mean` and `gm`). Their features summarize the whole retained run, including
+the frames being predicted, which measurably helps them (below), so this is
+retrospective analysis, not online forecasting.
+
+**Voxel weighting results.** A 5-fold participant cross-validation on the 40
+AOMIC participants above (resting state, TR 0.75 s and 2 s; `fit_public`
+defaults with `--drop-initial-frames 3`; one seed) scored every option on the
+plain parcels:
+
+| model input | held-out one-step MSE | vs plain parcels (95% CI) | participants improved |
+|---|---|---|---|
+| plain parcels (`mean`, default) | 0.677 | | |
+| `--parcel-pooling gm` | 0.670 | 1.0% (0.8 to 1.3) | 39 of 40 |
+| `--parcel-pooling learned` | 0.652 | 3.8% (3.4 to 4.2) | 40 of 40 |
+| `--parcel-pooling learned-dynamic` | 0.652 | 3.7% (3.3 to 4.1) | 40 of 40 |
+
+- The learned weights helped at both TRs (3.1% at 0.75 s, 4.4% at 2 s), most
+  in cortex (5.7%), by 1.1-1.5% in striatum, thalamus, hippocampus and
+  amygdala, and by 0.2% in pallidum.
+- Up to a third of the learned gain relies on features that summarize the
+  predicted frames. With features from the first half of each held-out run
+  only, the second half improved by 2.6% (2.1 to 3.1) instead of 3.9%. With
+  features from the second half only, it improved by 4.5%. The `gm` weights
+  are anatomical, so they cannot look ahead.
+- Per-frame weights added nothing: their learned per-frame terms stayed near
+  zero.
+- In cortex the learned weights put 72% of each parcel's weight on voxels that
+  are mostly gray matter. Gray-matter weighting gives the same share; uniform
+  weights give 57%. Their strongest correlate was a voxel's lag-1
+  autocorrelation (Spearman 0.59 in cortex). Because the loss rewards
+  predictable voxels, they may favour slow non-neural signal, such as from
+  draining veins, as well as cleaner gray matter.
+- The inputs carry the gain, not the model. A ridge VAR(1) fed the same inputs
+  improved by as much (1.0% with `gm`, 3.7% learned). With matched inputs the
+  NMD stayed 0.3-0.5% behind the per-TR ridge VAR(1) on these data, as it does
+  on plain parcels.
+- `--voxel-weights gm` runs, whose targets are weighted too, gave the same
+  skill over the train-fitted AR(1) as plain runs (7.2% vs 7.1%, p = 0.23).
+
+These options stay off by default because they need voxelwise derivatives,
+which Open-fMIND does not share.
 
 The extraction validates template name, ROI coverage, affine/resampling grid,
 brain mask when present, and sidecar/header TR. NIfTI extraction currently

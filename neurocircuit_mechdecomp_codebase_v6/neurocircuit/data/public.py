@@ -115,9 +115,16 @@ def template_entity(path):
     return entity(path, "space") or entity(path, "tpl")
 
 
+def _same_template(path, atlas_space, what):
+    if template_entity(path) != atlas_space:
+        raise ValueError(f"{what} must name the BOLD template in a space- or tpl- entity; "
+                         "a native/T1w-space map would be misaligned")
+
+
 def extract_bids_run(bold, atlas, roi_map, *, dataset, atlas_space,
                      sidecar=None, brain_mask=None, min_coverage=.8, tr=None,
-                     voxel_weights=None, weighted_rois=None):
+                     voxel_weights=None, weighted_rois=None, return_voxels=False,
+                     voxel_features=None):
     """Read an already preprocessed volume, not raw BIDS. No cross-template warp.
 
     Each parcel is the mean of its covered voxels. With `voxel_weights`, a 3D map in
@@ -125,6 +132,10 @@ def extract_bids_run(bold, atlas, roi_map, *, dataset, atlas_space,
     `weighted_rois` (default: all) become weighted means: each voxel counts in
     proportion to the map's partial-volume average over that voxel, so a voxel with
     twice the gray-matter fraction of another counts twice as much.
+
+    With `return_voxels`, returns (record, ParcelVoxels) for learned pooling: every
+    covered voxel's series, its parcel and weight, and `voxel_features` ({name: 3D map
+    in the same template}) averaged over each voxel like the weights.
     """
     import nibabel as nib
     from nibabel.processing import resample_from_to
@@ -156,10 +167,10 @@ def extract_bids_run(bold, atlas, roi_map, *, dataset, atlas_space,
         covered &= np.asarray(mask.dataobj) > 0
     weighted = set(ids if weighted_rois is None else weighted_rois)
     weights = None
+    for path in (voxel_features or {}).values():
+        _same_template(path, atlas_space, "Voxel feature map")
     if voxel_weights is not None:
-        if template_entity(voxel_weights) != atlas_space:
-            raise ValueError("Voxel weight map must name the BOLD template in a space- or tpl- "
-                             "entity; a native/T1w-space map would be misaligned")
+        _same_template(voxel_weights, atlas_space, "Voxel weight map")
         if weighted - set(ids):
             raise ValueError(f"Unknown weighted ROIs: {sorted(weighted - set(ids))[:5]}")
         needed = np.argwhere(covered & np.isin(a, [l for n, l in zip(ids, labels) if n in weighted]))
@@ -167,7 +178,7 @@ def extract_bids_run(bold, atlas, roi_map, *, dataset, atlas_space,
         weights[tuple(needed.T)] = average_onto_grid(nib.load(str(voxel_weights)), img.affine, needed)
         if not np.isfinite(weights).all() or weights.min() < 0:
             raise ValueError("Voxel weights must be finite and nonnegative")
-    means, fractions, weight_mean, effective = [], [], [], []
+    means, fractions, weight_mean, effective, voxel_sets = [], [], [], [], []
     native = np.asarray(original.dataobj)
     native_volume = abs(np.linalg.det(original.affine[:3,:3]))
     target_volume = abs(np.linalg.det(img.affine[:3,:3]))
@@ -181,7 +192,10 @@ def extract_bids_run(bold, atlas, roi_map, *, dataset, atlas_space,
         fractions.append(float(fraction))
         if fraction < min_coverage or not good.any():
             raise ValueError(f"{name}: insufficient BOLD coverage ({fraction:.1%})")
-        if weights is None or name not in weighted:
+        uniform = weights is None or name not in weighted
+        if return_voxels:
+            voxel_sets.append((np.argwhere(good), None if uniform else weights[good]))
+        if uniform:
             means.append(b[good].mean(axis=0))
             weight_mean.append(None)
             effective.append(None)
@@ -211,8 +225,23 @@ def extract_bids_run(bold, atlas, roi_map, *, dataset, atlas_space,
     if weights is not None:
         meta.update(parcel_weighting="voxel_map", voxel_weights=str(voxel_weights),
                     weight_mean=weight_mean, weight_effective_fraction=effective)
-    return TimeseriesRecord(entity(bold,"sub"),entity(bold,"ses") or "none",stem,
+    rec = TimeseriesRecord(entity(bold,"sub"),entity(bold,"ses") or "none",stem,
         dataset,resolved,np.asarray(means,np.float32),ids,metadata=meta)
+    if not return_voxels:
+        return rec
+    from neurocircuit.data.voxels import ParcelVoxels
+    ijk = np.concatenate([v for v, _ in voxel_sets])
+    pv = ParcelVoxels(b[tuple(ijk.T)],
+        np.concatenate([np.full(len(v), k) for k, (v, _) in enumerate(voxel_sets)]),
+        np.concatenate([np.ones(len(v)) if w is None else w for v, w in voxel_sets]).astype(np.float32),
+        ids, ijk, img.affine.astype(np.float64),
+        {k: average_onto_grid(nib.load(str(p)), img.affine, ijk).astype(np.float32)
+         for k, p in (voxel_features or {}).items()},
+        {"subject_id": rec.subject_id, "run_id": rec.run_id, "dataset": dataset, "path": str(bold),
+         "feature_maps": {k: str(p) for k, p in (voxel_features or {}).items()},
+         "parcel_weighting": meta["parcel_weighting"], "motion_regression": False})
+    pv.validate()
+    return rec, pv
 
 
 def motion_qc(rec, confounds, *, regress=False, max_fd_fraction=None):
@@ -222,7 +251,6 @@ def motion_qc(rec, confounds, *, regress=False, max_fd_fraction=None):
     WM or CSF regression is performed here to avoid silently removing physiology.
     """
     from dataclasses import replace
-    columns=("trans_x","trans_y","trans_z","rot_x","rot_y","rot_z")
     if len(confounds)!=rec.timeseries.shape[1] or "framewise_displacement" not in confounds:
         raise ValueError("Confound table length/FD mismatch")
     fd=np.asarray(confounds["framewise_displacement"],float)
@@ -238,13 +266,21 @@ def motion_qc(rec, confounds, *, regress=False, max_fd_fraction=None):
           "motion_regression":bool(regress)}
     if not regress:
         return replace(rec,metadata=info)
+    return replace(rec,timeseries=regress_motion(rec.timeseries,confounds),metadata=info)
+
+
+def regress_motion(x, confounds):
+    """Remove the 24 motion regressors from x [N,T] (ROIs or voxels), keeping each row's
+    mean, scale and timing. Linear, so pooling voxels before or after gives the same parcels."""
+    columns=("trans_x","trans_y","trans_z","rot_x","rot_y","rot_z")
     motion=np.asarray(confounds[list(columns)],float)
+    if len(motion)!=x.shape[1]:
+        raise ValueError("Confound table length mismatch")
     if not np.isfinite(motion).all():
         raise ValueError("Nonfinite motion regressors")
     derivative=np.diff(motion,axis=0,prepend=motion[0:1])
     design=np.column_stack((motion,derivative,motion**2,derivative**2))
     design-=design.mean(0)
     # Remove motion effects while preserving original ROI mean/scale and timing.
-    beta=np.linalg.lstsq(design,rec.timeseries.T,rcond=None)[0]
-    residual=(rec.timeseries.T-design@beta).T.astype(np.float32)
-    return replace(rec,timeseries=residual,metadata=info)
+    beta=np.linalg.lstsq(design,x.T,rcond=None)[0]
+    return (x.T-design@beta).T.astype(np.float32)

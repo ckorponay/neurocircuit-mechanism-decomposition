@@ -1,13 +1,17 @@
 """Student entry point: download Open-fMIND or extract a local BIDS derivative."""
 import argparse
+from dataclasses import replace
 from pathlib import Path
 from neurocircuit.data.public import entity, extract_bids_run, save_run, template_entity
+from neurocircuit.data.voxels import save_voxels, voxel_path
 
 
 def find_probseg(derivatives, bold, space, label="GM"):
     """The subject's fMRIPrep tissue probability map for `label` in template `space`."""
     sub, ses = entity(bold, "sub"), entity(bold, "ses")
-    hits = [p for p in sorted((Path(derivatives) / f"sub-{sub}").rglob(f"*_label-{label}_probseg.nii.gz"))
+    # The subject folder holding the run, so --derivatives may also be a parent folder.
+    root = next((p for p in Path(bold).parents if p.name == f"sub-{sub}"), Path(derivatives) / f"sub-{sub}")
+    hits = [p for p in sorted(root.rglob(f"*_label-{label}_probseg.nii.gz"))
             if entity(p, "sub") == sub and template_entity(p) == space]
     # Session-specific anatomy, when fMRIPrep wrote it, beats the subject-level one.
     if ses and any(entity(p, "ses") == ses for p in hits):
@@ -16,6 +20,15 @@ def find_probseg(derivatives, bold, space, label="GM"):
         raise ValueError(f"Expected one sub-{sub} label-{label}_probseg in space {space}, found "
                          f"{[p.name for p in hits]}. Include {space} in fMRIPrep --output-spaces.")
     return hits[0]
+
+
+def tissue_maps(derivatives, bold, space):
+    """{gm, wm, csf: fMRIPrep probseg in `space`}, or {} (with a note) if any is missing."""
+    try:
+        return {t.lower(): find_probseg(derivatives, bold, space, t) for t in ("GM", "WM", "CSF")}
+    except ValueError as exc:
+        print(f"Saving {bold.name} voxels without tissue fractions: {exc}", flush=True)
+        return {}
 
 
 def find_confounds(bold):
@@ -58,6 +71,10 @@ def main():
         help="gm: average each cortical parcel weighted by every voxel's gray-matter fraction, "
              "from the subject's fMRIPrep label-GM_probseg in --space. Subcortical parcels stay "
              "plain means: T1 tissue maps call most of the thalamus and pallidum white matter")
+    bids.add_argument("--save-voxels",action="store_true",
+        help="Also write every parcel voxel's time series, with its gray-matter/white-matter/CSF "
+             "fractions when fMRIPrep wrote them in --space, to <out-dir>/run-NNNNN/voxels.npz "
+             "for train_public --parcel-pooling (gm, learned or learned-dynamic)")
     a=p.parse_args()
     if a.source=="openfmind":
         from neurocircuit.data.openfmind import download_runs
@@ -76,19 +93,28 @@ def main():
             if not weighted:
                 raise ValueError("--voxel-weights gm weights cortical (C_*) ROIs; the ROI map has none")
         for i,f in enumerate(files[:a.max_runs]):
+            out=Path(a.out_dir)/f"run-{i:05d}.npz"
+            if out.exists() or (a.save_voxels and voxel_path(out).exists()):
+                raise FileExistsError(out)
             mask=f.with_name(f.name.replace("desc-preproc_bold","desc-brain_mask"))
-            rec=extract_bids_run(f,a.atlas,a.roi_map,dataset=a.dataset,atlas_space=a.space,
+            got=extract_bids_run(f,a.atlas,a.roi_map,dataset=a.dataset,atlas_space=a.space,
                   brain_mask=mask if mask.exists() else None,min_coverage=a.min_coverage,
                   voxel_weights=find_probseg(a.derivatives,f,a.space) if a.voxel_weights else None,
-                  weighted_rois=weighted)
+                  weighted_rois=weighted,return_voxels=a.save_voxels,
+                  voxel_features=tissue_maps(a.derivatives,f,a.space) if a.save_voxels else None)
+            rec,vox=got if a.save_voxels else (got,None)
             if a.motion_regress or a.max_fd_fraction is not None:
                 import pandas as pd
-                from neurocircuit.data.public import motion_qc
-                rec=motion_qc(rec,pd.read_csv(find_confounds(f),sep="\t"),regress=a.motion_regress,max_fd_fraction=a.max_fd_fraction)
-            out=Path(a.out_dir)/f"run-{i:05d}.npz"
-            if out.exists():
-                raise FileExistsError(out)
+                from neurocircuit.data.public import motion_qc,regress_motion
+                confounds=pd.read_csv(find_confounds(f),sep="\t")
+                rec=motion_qc(rec,confounds,regress=a.motion_regress,max_fd_fraction=a.max_fd_fraction)
+                if vox is not None and a.motion_regress:
+                    # The same regression as the parcels, so the voxels still pool to them.
+                    vox=replace(vox,voxels=regress_motion(vox.voxels,confounds),
+                                metadata={**vox.metadata,"motion_regression":True})
             save_run(out,rec)
+            if vox is not None:
+                save_voxels(voxel_path(out),vox)
             print(out,flush=True)
 
 if __name__=="__main__":

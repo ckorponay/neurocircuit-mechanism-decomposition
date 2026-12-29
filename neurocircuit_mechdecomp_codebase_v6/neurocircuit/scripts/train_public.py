@@ -44,6 +44,17 @@ TRAINING_DEFAULTS={"bold":dict(lr=1e-3,epochs=50,select_best_epoch=True,within_s
                    "neural":dict(lr=1e-4,epochs=2,select_best_epoch=False,within_subcortical_edges=False,
                                  max_frames=128)}
 RIDGE_GRID=(1e-3,3e-3,1e-2,3e-2,1e-1,3e-1,1.,3.)
+# How the model's input parcels are formed: the run's stored parcel series (mean); a fixed
+# gray-matter weighting of each cortical parcel's voxels (gm, the same weights as
+# prepare_public bids --voxel-weights gm); or a learned pooling of its voxels with static
+# per-voxel weights or weights that also change every frame. All but mean read the voxels
+# saved by prepare_public bids --save-voxels. Targets stay the stored parcel series.
+# In a 5-fold participant cross-validation on 40 AOMIC participants (two TRs), held-out
+# one-step MSE fell by 1.0% with gm and by 3.8% with learned (lower for all 40; 2.6% when
+# the voxel features came only from earlier frames, see docs/PUBLIC_DATA_V3_5.md).
+# learned-dynamic was no better than learned. Off by default: they need voxelwise
+# derivatives, which Open-fMIND does not share.
+PARCEL_POOLING=("mean","gm","learned","learned-dynamic")
 
 
 def fit_ridge_var1(series,groups,lambdas=RIDGE_GRID):
@@ -65,7 +76,8 @@ def fit_public(paths,out,*,atlas="public150",mode="bold",epochs=None,seed=0,
                max_frames=None,max_lag_seconds=6.,map_steps=25,outer_steps=2,
                d_model=24,interaction_dim=8,device="cpu",architecture="v3.5",
                temporal_kernel_size=5,drop_initial_frames=0,lr=None,
-               select_best_epoch=None,within_subcortical_edges=None,global_low_rank_rank=0):
+               select_best_epoch=None,within_subcortical_edges=None,global_low_rank_rank=0,
+               parcel_pooling="mean"):
     """Train on the training subjects and evaluate every run.
 
     epochs, lr, select_best_epoch, within_subcortical_edges and max_frames default per mode
@@ -75,7 +87,18 @@ def fit_public(paths,out,*,atlas="public150",mode="bold",epochs=None,seed=0,
     select_best_epoch, validation runs are scored after every epoch and the saved model
     holds the epoch with the lowest mean validation one-step MSE. Validation runs never
     update the weights.
+
+    Any parcel_pooling but "mean" (BOLD mode) feeds the model a weighting of each run's
+    voxels (voxel_path(run), from prepare_public bids --save-voxels): "gm" weights every
+    voxel of a cortical parcel by its stored gray-matter fraction; "learned" learns the
+    weights with the model, starting from the run's own parcels; "learned-dynamic" also
+    lets them change every frame. Predictions are still scored against the stored parcel
+    series, so metrics and baselines stay comparable with "mean".
     """
+    if parcel_pooling not in PARCEL_POOLING:
+        raise ValueError(f"parcel_pooling must be one of {PARCEL_POOLING}")
+    if parcel_pooling!="mean" and mode!="bold":
+        raise ValueError("Voxel-based parcel pooling is only defined for BOLD mode")
     if architecture not in ("v3.5","v4") or temporal_kernel_size < 1:
         raise ValueError("Invalid architecture or temporal kernel")
     v4=architecture=="v4"
@@ -128,7 +151,35 @@ def fit_public(paths,out,*,atlas="public150",mode="bold",epochs=None,seed=0,
         temporal_kernel_size=kernel,global_low_rank_rank=global_low_rank_rank).to(device)
     route=torch.as_tensor(routing,device=device)
     dyn=torch.as_tensor(dynamics,device=device)
-    opt=torch.optim.Adam(model.parameters(),lr=lr)
+    pooling,pool_inputs,feature_names,fixed_inputs=None,[],None,None
+    if parcel_pooling=="gm":
+        from neurocircuit.data.voxels import load_voxels,voxel_path
+        fixed_inputs=[]
+        for p,r,w in zip(paths,records,windows):
+            pv=load_voxels(voxel_path(p),r)
+            if "gm" not in pv.features:
+                raise ValueError(f"No gray-matter fractions (gm) in {voxel_path(p)}")
+            # Cortical regions are C_* in both atlases. Subcortical parcels keep the run's
+            # own weights, as with prepare_public bids --voxel-weights gm.
+            cortical=np.array([str(k).startswith("C_") for k in pv.roi_ids])[pv.parcel]
+            x=pv.parcel_series(np.where(cortical,pv.features["gm"],pv.weight))[:,w].astype(np.float32)
+            sd=x.std(axis=1,keepdims=True)
+            if np.any(sd<=1e-8):
+                raise ValueError(f"Constant gray-matter-weighted parcel: {r.run_id}")
+            fixed_inputs.append(torch.as_tensor((x-x.mean(axis=1,keepdims=True))/sd,device=device)[None])
+    elif parcel_pooling!="mean":
+        from neurocircuit.data.voxels import load_voxels,voxel_path
+        from neurocircuit.models.voxel_pooling import LearnedParcelPooling,pooling_inputs
+        for p,r,w in zip(paths,records,windows):
+            tensors,names=pooling_inputs(load_voxels(voxel_path(p),r),w,device)
+            if feature_names not in (None,names):
+                raise ValueError(f"Voxel features differ between runs: {feature_names} vs {names}")
+            feature_names=names
+            pool_inputs.append(tensors)
+        pooling=LearnedParcelPooling(len(ids),len(feature_names),
+                                     dynamic=parcel_pooling=="learned-dynamic").to(device)
+    params=list(model.parameters())+([] if pooling is None else list(pooling.parameters()))
+    opt=torch.optim.Adam(params,lr=lr)
     out=Path(out)
     out.mkdir(parents=True,exist_ok=False)
     train=[i for i,s in enumerate(splits) if s=="train"]
@@ -150,9 +201,21 @@ def fit_public(paths,out,*,atlas="public150",mode="bold",epochs=None,seed=0,
                     raise ValueError("Invalid normalized HRF")
                 hrs.append(torch.as_tensor(h,dtype=torch.float32,device=device))
 
+    def pooled_input(i):
+        """Run i as the model sees it under learned pooling, rescaled like data[i]."""
+        x=pooling(**pool_inputs[i])
+        x=x-x.mean(1,keepdim=True)
+        return (x/x.std(1,keepdim=True,correction=0).clamp_min(1e-8))[None]
+
     def estimate(i):
         if mode=="bold":
-            return data[i],None
+            if fixed_inputs is not None:
+                return fixed_inputs[i],None
+            if pooling is None:
+                return data[i],None
+            # Gradients reach the pooling only while training.
+            with torch.set_grad_enabled(model.training):
+                return pooled_input(i),None
         r=records[i]
         # Inference optimizes states; model weights are unchanged on held-out runs.
         result=infer_latent_and_drive_alternating(model,data[i],route,tr_seconds=r.tr_seconds,
@@ -160,10 +223,16 @@ def fit_public(paths,out,*,atlas="public150",mode="bold",epochs=None,seed=0,
             n_outer_steps=outer_steps,map_steps_first=map_steps,map_steps_refine=map_steps)
         return result["x_hat"].detach(),result
 
+    def scoring_target(i,x):
+        """What run i's predictions are scored against: in BOLD mode its stored parcel
+        series (equal to x unless the input is a learned pooling), else the states x."""
+        return data[i] if mode=="bold" else x
+
     def loss(i,x):
         return latent_dynamics_loss(model,x,route,dynamics_mask=dyn,
             tr_seconds=records[i].tr_seconds,max_lag_seconds=max_lag_seconds,return_details=True,
-            burn_in=history_burn(records[i]) if v4 else 0)
+            burn_in=history_burn(records[i]) if v4 else 0,
+            target=None if parcel_pooling=="mean" else data[i])
 
     def validation_mse():
         # The "dynamics_mse" reported below, averaged over validation runs.
@@ -174,8 +243,12 @@ def fit_public(paths,out,*,atlas="public150",mode="bold",epochs=None,seed=0,
             with torch.no_grad():
                 _,detail=loss(i,x)
             burn=history_burn(records[i])
-            values.append(float(torch.mean((detail["prediction"][:,:,burn:]-x[:,:,1+burn:])**2)))
+            values.append(float(torch.mean((detail["prediction"][:,:,burn:]-scoring_target(i,x)[:,:,1+burn:])**2)))
         return float(np.mean(values))
+
+    def snapshot():
+        copy=lambda m:None if m is None else {k:v.detach().clone() for k,v in m.state_dict().items()}
+        return copy(model),copy(pooling)
 
     # Fit a diagonal AR coefficient on train participants only (per TR group).
     ar={}
@@ -221,7 +294,7 @@ def fit_public(paths,out,*,atlas="public150",mode="bold",epochs=None,seed=0,
             if not torch.isfinite(val):
                 raise RuntimeError("Nonfinite training loss")
             val.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(),1.)
+            torch.nn.utils.clip_grad_norm_(params,1.)
             opt.step()
             losses.append(float(val.detach()))
         history.append(float(np.mean(losses)))
@@ -231,13 +304,14 @@ def fit_public(paths,out,*,atlas="public150",mode="bold",epochs=None,seed=0,
             if not np.isfinite(validation_history[-1]):
                 raise RuntimeError("Nonfinite validation MSE")
             if best is None or validation_history[-1]<best[0]:
-                best=(validation_history[-1],epoch+1,
-                      {k:v.detach().clone() for k,v in model.state_dict().items()})
+                best=(validation_history[-1],epoch+1,snapshot())
             line+=f", validation MSE {validation_history[-1]:.6g}"
         print(line,flush=True)
     selected_epoch=epochs
     if select_best_epoch:
-        model.load_state_dict(best[2])
+        model.load_state_dict(best[2][0])
+        if pooling is not None:
+            pooling.load_state_dict(best[2][1])
         selected_epoch=best[1]
         print(f"keeping epoch {selected_epoch} (lowest validation MSE {best[0]:.6g})",flush=True)
 
@@ -249,12 +323,17 @@ def fit_public(paths,out,*,atlas="public150",mode="bold",epochs=None,seed=0,
             _,detail=loss(i,x)
             # Ignore zero-padded lag history for metric calculation.
             burn=history_burn(r)
-            target=x[:,:,1+burn:]
+            y=scoring_target(i,x)
+            target=y[:,:,1+burn:]
             prediction=detail["prediction"][:,:,burn:]
             mse=lambda a,b:float(torch.mean((a-b)**2))
             metrics={"dynamics_mse":mse(prediction,target)}
+            if parcel_pooling!="mean":
+                # Mean over regions of the correlation between pooled input and stored parcels.
+                metrics["pooled_input_correlation"]=float((x*y).mean(-1).mean())
             if mode=="bold":
-                previous=x[:,:,burn:-1]
+                # Baselines always use the stored parcel series.
+                previous=y[:,:,burn:-1]
                 metrics["persistence_mse"]=mse(previous,target)
                 coefficient=ar.get(round(r.tr_seconds,6))
                 metrics["train_ar1_mse"]=None if coefficient is None else mse(previous*coefficient[None,:,None],target)
@@ -298,10 +377,13 @@ def fit_public(paths,out,*,atlas="public150",mode="bold",epochs=None,seed=0,
                 map_steps=map_steps,outer_steps=outer_steps,architecture=architecture,
                 temporal_kernel_size=kernel,input_coupling="diagonal" if v4 else "low_rank",
                 drop_initial_frames=drop_initial_frames,within_subcortical_edges=within_subcortical_edges,
-                global_low_rank_rank=global_low_rank_rank)
-    torch.save({"model_state_dict":model.state_dict(),"config":config,
+                global_low_rank_rank=global_low_rank_rank,parcel_pooling=parcel_pooling)
+    checkpoint={"model_state_dict":model.state_dict(),"config":config,
                 "selected_epoch":selected_epoch,"roi_ids":ids,
-                "routing_mask":routing,"dynamics_mask":dynamics},out/"model.pt")
+                "routing_mask":routing,"dynamics_mask":dynamics}
+    if pooling is not None:
+        checkpoint.update(pooling_state_dict=pooling.state_dict(),pooling_feature_names=feature_names)
+    torch.save(checkpoint,out/"model.pt")
     report={"mode":mode,"interpretation":("Offline BOLD one-step prediction; not inferred neural signals"
         if mode=="bold" else "Exploratory alternating E/M inference on vascular-cleaned BOLD, not validated neural recovery"),
         "config":config,"training_loss":history,
@@ -310,6 +392,9 @@ def fit_public(paths,out,*,atlas="public150",mode="bold",epochs=None,seed=0,
         "baselines":{name:{"lambda":v["lambda"],"validation_mse_by_lambda":v["validation_mse_by_lambda"]}
                      for name,v in var1.items()},
         "summary":summary,"runs":results}
+    if pooling is not None:
+        report["pooling"]={"feature_names":feature_names,
+            "dynamic_gain":pooling.dynamic_gain.tolist() if pooling.dynamic else None}
     (out/"metrics.json").write_text(json.dumps(report,indent=2,allow_nan=False)+"\n")
     return report
 
@@ -335,6 +420,12 @@ def main():
              f"mask; public150 only (default: {by_mode('within_subcortical_edges')})")
     p.add_argument("--global-low-rank-rank",type=int,default=0,
         help="Rank of a shared all-region low-rank term in the SSM dynamics (default: 0, off)")
+    p.add_argument("--parcel-pooling",choices=PARCEL_POOLING,default="mean",
+        help="Model input: each run's stored parcels (mean), or a weighting of its voxels "
+             "from prepare_public bids --save-voxels: by gray-matter fraction in cortical "
+             "parcels (gm), learned per voxel (learned), or learned and changing every frame "
+             "(learned-dynamic). Predictions are still scored against the stored parcels "
+             "(default: mean)")
     p.add_argument("--max-frames",type=int,default=None,
         help=f"Frames kept per run, 0 for the whole run (default: {by_mode('max_frames')})")
     p.add_argument("--drop-initial-frames",type=int,default=0,
@@ -355,7 +446,7 @@ def main():
          map_steps=a.map_steps,outer_steps=a.outer_steps,device=a.device,
          architecture=a.architecture,temporal_kernel_size=a.temporal_kernel_size,
          drop_initial_frames=a.drop_initial_frames,within_subcortical_edges=a.within_subcortical_edges,
-         global_low_rank_rank=a.global_low_rank_rank)
+         global_low_rank_rank=a.global_low_rank_rank,parcel_pooling=a.parcel_pooling)
 
 if __name__=="__main__":
     main()
