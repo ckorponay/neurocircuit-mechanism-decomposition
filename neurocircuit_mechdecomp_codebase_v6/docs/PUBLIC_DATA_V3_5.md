@@ -69,7 +69,11 @@ Pallidum-mediated routes are coarse hypotheses; hyperdirect, substantia nigra,
 VTA, STN and ventral pallidum mechanisms cannot be resolved with this atlas.
 The primary 164-region graph is unchanged. Both graphs keep cortical
 within-network dynamics and low-rank cortical propagation separate from the
-core routing head.
+core routing head. In BOLD mode `train_public` also adds the 642 pairs of
+distinct regions inside one subcortical structure (striatum, thalamus,
+hippocampus, amygdala or pallidum, across hemispheres) to the public150
+dynamics mask, not the routing mask; `--no-within-subcortical-edges` removes
+them.
 
 Only the **quasiraw** corpus is ingested. The preproc corpus can delete frames;
 a shortened series cannot be treated as regularly sampled without the original
@@ -77,10 +81,20 @@ frame indices. Even when the central timepoints match, the independently
 parcellated atlas arrays may differ in registration or coverage from our
 custom 164-region non-overlapping volume; never pool the two schemas.
 
+Some acquisitions retain the non-steady-state (T1 equilibration) first volume,
+whose intensity can exceed the rest of the run by tens of standard deviations.
+Because each run is z-scored over its selected segment, one such frame inflates
+the denominator and deflates every variance-scaled metric. Pass
+`--drop-initial-frames N` (default 0) to exclude leading frames from both the
+window and the rescaling; only leading frames are removed, so the retained
+segment stays regularly sampled and no interior frame is censored. The artifact
+is acquisition-specific rather than universal — inspect the first frames of a
+new dataset before choosing N.
+
 ```bash
 python -m neurocircuit.scripts.train_public \
   --runs public_runs/openfmind --out-dir public_results/openfmind_bold \
-  --atlas public150 --mode bold --epochs 2
+  --atlas public150 --mode bold
 ```
 
 **BOLD mode** learns retrospective one-step BOLD dynamics (not neural activity).
@@ -92,9 +106,45 @@ no implicit resampling, padding across subjects, or concatenation of censored
 frames. Different datasets can reuse subject identifiers; cross-dataset
 duplicate participants must be checked independently. Offline preprocessing
 and within-run z-scoring use the whole selected segment, so this is not a
-prospective real-time forecasting test. A diagonal AR baseline is fitted on
-training runs at each TR; metrics are per run, and validation/test are not used
-for optimization. Choose hyperparameters on validation only.
+prospective real-time forecasting test. Three linear baselines are fitted on
+training runs: a diagonal AR(1) at each TR, and two ridge VAR(1) models in which
+every region's previous frame predicts each region, one fitted per TR and one
+pooled over TRs. Every method is scored on the same frames of each run. Metrics
+are per run; `summary` in `metrics.json` (also printed) gives validation and
+test means and the model's skill against each baseline, over runs where every
+baseline exists. Validation runs never update any weights, but they do choose
+the saved epoch (below) and the VAR ridge strengths, so judge the model on test
+runs. Choose any other hyperparameters on validation only. AR(1) alone is a low
+bar: in the Open-fMIND evaluation the pooled ridge VAR(1) was 4.1% better than
+AR(1) and 0.4% better than the trained model.
+
+**Training defaults.** BOLD mode trains with Adam at lr 1e-3 on each run's
+whole retained segment for up to 50 epochs. After each epoch it scores the
+validation runs, and it saves the epoch with the lowest mean validation
+one-step MSE (`validation_mse` and `selected_epoch` in `metrics.json`). In a
+five-fold participant cross-validation on 120 Open-fMIND participants (six
+sites, first 3 frames dropped), lr 1e-3 with this epoch selection gave 3.4%
+lower held-out MSE than the train-fitted AR(1) on 128-frame windows. Adding
+the within-subcortical edges (above) raised that to 3.7%, mostly in striatum.
+Training on whole runs instead of 128-frame windows then lowered held-out MSE
+on whole runs by a further 1.0% (lower on 77% of participants), and the best
+epochs moved to about 36-39, hence the 50-epoch cap. A default run on 60 participants takes about 14 minutes on two CPU threads. The
+earlier defaults (lr 1e-4, 2 epochs, 128 frames, no within-subcortical edges)
+left the weights close to their initialization and were 0.5% worse than
+AR(1). To reproduce a run made with the earlier defaults, pass `--lr 1e-4
+--epochs 2 --max-frames 128 --no-select-best-epoch
+--no-within-subcortical-edges`. Neural mode keeps lr 1e-4, 2 epochs, 128
+frames, the last epoch and the original masks: these settings are untested
+there, and every neural-mode epoch also runs E-step inference.
+
+**Optional global component.** `--global-low-rank-rank K` adds a learned rank-K
+term over all regions to the SSM dynamics, like the cortical low-rank block but
+across the whole graph. It starts as the global mean with zero gain, so the
+initial model is unchanged. It is off by default. In the same cross-validation,
+ranks 1 and 3 changed held-out MSE by less than 0.1%. The Transformer routing
+still added 1.2% on top of it, yet the routed drive remained almost one shared
+signal (its first component carried 92% of the drive's variance), so read
+routing weights as region-specific influence with caution.
 
 ## 4. Optional parcel-level RAPIDTIDE and rsHRF
 
@@ -144,7 +194,7 @@ weights; reports latent dynamics residual and vascular-cleaned BOLD
 reconstruction error, not neural ground truth. It exports x_hat, A_d, B_d and
 routing/lag summaries per run. These parameters require synthetic recovery,
 repeatability and task/perturbation validation before mechanistic interpretation.
-The model uses short pilot defaults (6-second lag window, 128 frames, 24 model
+Neural mode uses short pilot defaults (6-second lag window, 128 frames, 24 model
 dimensions); grant-scale configuration and physiologically validated windows
 should be chosen separately. `--max-frames 0` keeps the whole run. Initial HRF
 convolution uses zero prehistory and may have edge bias; inspect boundary
@@ -170,6 +220,146 @@ python -m neurocircuit.scripts.prepare_public bids \
 python -m neurocircuit.scripts.train_public --runs public_runs/openneuro \
   --out-dir public_results/openneuro_bold --mode bold --atlas cbgtc_v1
 ```
+
+**public150 from fMRIPrep derivatives.** Open-fMIND supplies public150 only as
+already averaged parcel series. To extract the same 150 regions from voxelwise
+derivatives in fMRIPrep's default template, build the label image once with
+`bash scripts/build_public150_fmriprep.sh`. It downloads checksum-verified
+TemplateFlow Schaefer2018 and Tian S3 files that are defined in
+MNI152NLin2009cAsym, so nothing is warped between templates. Then run:
+
+```bash
+python -m neurocircuit.scripts.prepare_public bids \
+  --derivatives /path/to/fmriprep --space MNI152NLin2009cAsym \
+  --atlas atlases/public150/public150_MNI152NLin2009cAsym_dseg.nii.gz \
+  --roi-map atlases/public150/public150_labels.tsv \
+  --dataset dsXXXXXX --task rest --out-dir public_runs/openneuro150
+```
+
+These runs train with `--atlas public150`. Orbitofrontal and temporal-pole
+parcels often fall partly outside fMRIPrep's BOLD brain mask because of
+susceptibility dropout. If extraction stops on their coverage, lower
+`--min-coverage` rather than dropping the mask; 0.35 kept all 150 parcels for
+the first 20 participants of AOMIC PIOP1 and PIOP2 (ds002785, ds002790), whose
+lowest coverage was 39% (left orbitofrontal cortex). Do not pool these runs with
+Open-fMIND's. For the same AOMIC participants their parcel series correlated
+0.89-0.92 (median over parcels) with Open-fMIND's, which used fMRIPrep 25.2.3,
+2 mm output and nilearn's label averaging (the AOMIC derivatives are fMRIPrep
+1.4.1 at 3 mm).
+
+**Optional gray-matter weighting.** By default a parcel is the plain mean of
+its covered voxels. `--voxel-weights gm` instead weights every voxel of a
+cortical parcel by its gray-matter fraction, so a voxel with twice another's
+gray matter counts twice as much. The fraction comes from the subject's own
+fMRIPrep tissue map (`label-GM_probseg` in `--space`), averaged over each BOLD
+voxel's footprint. This down-weights voxels that are mostly CSF or white
+matter: at 3 mm the average AOMIC cortical voxel was about 50% gray matter, 25%
+CSF and 20% white matter. Subcortical parcels stay plain means, because T1
+tissue segmentation calls most of the thalamus (mean gray-matter fraction 0.23)
+and nearly all of the pallidum (0.03) white matter, so weighting would reduce
+them to a few edge voxels. The flag needs fMRIPrep's anatomical outputs in the
+same template and stops if the map is missing, ambiguous or in another space.
+Each run's metadata records the map, every parcel's mean weight and its Kish
+effective voxel fraction (about 0.86 in cortex). On AOMIC, gray-matter weighted
+cortical parcels correlated 0.994 (median) with plain means. A model's MSE on
+weighted runs is not comparable with its MSE on plain runs, because the targets
+differ. To weight only the model's input and keep plain parcels as targets, use
+`--save-voxels` and `train_public --parcel-pooling gm` instead (next paragraph).
+
+**Optional learned voxel weighting.** `--save-voxels` also writes the time
+series of every voxel behind a run's parcels to `<out-dir>/run-NNNNN/voxels.npz`
+(about 40-75 MB per AOMIC run), with each voxel's gray-matter, white-matter and
+CSF fractions when fMRIPrep wrote tissue maps in `--space`. With
+`--motion-regress`, the voxels get the same regression as the parcels, so they
+still average to the stored parcel series; training checks this. Then:
+
+```bash
+python -m neurocircuit.scripts.train_public --runs public_runs/openneuro150 \
+  --atlas public150 --parcel-pooling learned --out-dir public_results/learned_pooling
+```
+
+This feeds the model a learned weighted average of each parcel's voxels instead
+of the stored parcel series. A voxel's weight is a softmax, within its parcel,
+of a score computed from its features. The features are the tissue fractions,
+temporal SNR, the voxel's SD relative to the parcel's median voxel, its lag-1
+autocorrelation, its correlation with the parcel series and its distance from
+the parcel centroid, each standardized over the run's voxels. The score comes
+from a small network shared by all regions plus a per-region linear term.
+`--parcel-pooling learned-dynamic` also lets the weights change every frame:
+a voxel's weight then also depends on how far its value in that frame is from
+its parcel's consensus, so outlying voxels can be down-weighted (or
+up-weighted) frame by frame. The pooling is trained with the model on the same
+one-step prediction loss. Two safeguards keep results comparable with the
+default:
+
+- All learned terms start at zero, so the initial input is exactly the stored
+  parcel series.
+- Predictions are still scored against the stored parcel series. If the
+  pooling also set its own target, it could make that target easier to predict
+  (for instance by smoothing it) without predicting the brain any better.
+  Because the target is fixed, MSE and the AR(1) and VAR(1) baselines mean the
+  same as with `--parcel-pooling mean`.
+
+`--parcel-pooling gm` instead feeds the model the gray-matter-weighted average
+of each cortical parcel's voxels (the weights of `--voxel-weights gm`;
+subcortical parcels unchanged), also scored against the stored parcels. Every
+mode but `mean` needs BOLD mode and a companion file for every run: `gm` needs
+its gray-matter fractions, the learned modes the same features in every run.
+The learned modes hold every run's voxels in memory: peak 4.4 GB for the 40
+AOMIC runs below, against about 2 GB for `mean` and `gm`. An epoch also takes
+7% longer than with `mean`. With `learned-dynamic` the figures are 6.3 GB and
+42%. The pooling adds 1,361 parameters to the model's 27,047.
+
+By default the learned modes' signal features summarize the whole retained run,
+including the frames being predicted, and that measurably helps them (below).
+`--past-voxel-stats SECONDS` computes them from earlier frames only. Frames go
+in blocks of SECONDS, and each block gets the statistics of every frame before
+it. The first block has no earlier frames, so tissue fractions and position
+alone weight it. Every frame is still scored, so results compare directly with
+the other modes. With `--past-voxel-stats 30` an epoch takes 25% longer than
+with `mean`, and the peak is 5.2 GB. Like every mode, it still z-scores each
+run over the whole run, so this is retrospective analysis, not online
+forecasting.
+
+**Voxel weighting results.** A 5-fold participant cross-validation on the 40
+AOMIC participants above (resting state, TR 0.75 s and 2 s; `fit_public`
+defaults with `--drop-initial-frames 3`; one seed) scored every option on the
+plain parcels:
+
+| model input | held-out one-step MSE | vs plain parcels (95% CI) | participants improved |
+|---|---|---|---|
+| plain parcels (`mean`, default) | 0.677 | | |
+| `--parcel-pooling gm` | 0.670 | 1.0% (0.8 to 1.3) | 39 of 40 |
+| `--parcel-pooling learned` | 0.652 | 3.8% (3.4 to 4.2) | 40 of 40 |
+| `--parcel-pooling learned-dynamic` | 0.652 | 3.7% (3.3 to 4.1) | 40 of 40 |
+| `--parcel-pooling learned --past-voxel-stats 30` | 0.661 | 2.5% (2.1 to 2.9) | 39 of 40 |
+
+- The learned weights helped at both TRs (3.1% at 0.75 s, 4.4% at 2 s), most
+  in cortex (5.7%), by 1.1-1.5% in striatum, thalamus, hippocampus and
+  amygdala, and by 0.2% in pallidum.
+- About a third of the learned gain relies on features that summarize the
+  predicted frames. With `--past-voxel-stats 30`, which never looks ahead, the
+  gain was 2.5% instead of 3.8% (1.9% at 0.75 s, 2.9% at 2 s; 3.8% in cortex).
+  Its MSE was still 1.4% (1.2 to 1.7) lower than with `gm`, for 38 of 40
+  participants.
+  The `gm` weights are anatomical, so they cannot look ahead.
+- Per-frame weights added nothing: their learned per-frame terms stayed near
+  zero.
+- In cortex the learned weights put 72% of each parcel's weight on voxels that
+  are mostly gray matter. Gray-matter weighting gives the same share; uniform
+  weights give 57%. Their strongest correlate was a voxel's lag-1
+  autocorrelation (Spearman 0.59 in cortex). Because the loss rewards
+  predictable voxels, they may favour slow non-neural signal, such as from
+  draining veins, as well as cleaner gray matter.
+- The inputs carry the gain, not the model. A ridge VAR(1) fed the same inputs
+  improved by as much (1.0% with `gm`, 3.7% learned). With matched inputs the
+  NMD stayed 0.3-0.5% behind the per-TR ridge VAR(1) on these data, as it does
+  on plain parcels.
+- `--voxel-weights gm` runs, whose targets are weighted too, gave the same
+  skill over the train-fitted AR(1) as plain runs (7.2% vs 7.1%, p = 0.23).
+
+These options stay off by default because they need voxelwise derivatives,
+which Open-fMIND does not share.
 
 The extraction validates template name, ROI coverage, affine/resampling grid,
 brain mask when present, and sidecar/header TR. NIfTI extraction currently

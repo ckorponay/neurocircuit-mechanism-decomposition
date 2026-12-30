@@ -10,7 +10,7 @@ from neurocircuit.data.public import save_run,load_run,subject_split,contiguous_
 from neurocircuit.data.schema import TimeseriesRecord
 from neurocircuit.data.openfmind import combine_run,read_range
 from neurocircuit.preprocessing.parcel_hemodynamics import load_rshrf_mat
-from neurocircuit.scripts.train_public import fit_public
+from neurocircuit.scripts.train_public import fit_public,fit_ridge_var1,RIDGE_GRID
 
 
 def records():
@@ -48,6 +48,62 @@ def test_splits_and_contiguous(tmp_path):
     p=save_run(tmp_path/"record.npz",r)
     assert np.array_equal(load_run(p).timeseries,r.timeseries)
     assert np.array_equal(load_run(p).valid_mask,r.valid_mask)
+
+
+def test_drop_initial_frames():
+    """Leading non-steady-state volumes can be excluded without scrubbing."""
+    rec=records()[0]
+    # Default is unchanged behaviour: the window still starts at frame 0.
+    assert contiguous_window(rec,10,5)==slice(0,10)
+    assert contiguous_window(rec,10,5,drop_initial=0)==slice(0,10)
+    # Dropping leading frames shifts the window start, keeping max_frames length.
+    assert contiguous_window(rec,10,5,drop_initial=1)==slice(1,11)
+    assert contiguous_window(rec,10,5,drop_initial=5)==slice(5,15)
+    # Whole run retained apart from the dropped head when max_frames is 0.
+    assert contiguous_window(rec,0,5,drop_initial=3)==slice(3,40)
+
+    # Composes with an existing valid_mask rather than overriding it.
+    valid=np.ones(40,bool);valid[12:18]=False
+    masked=replace(rec,valid_mask=valid)
+    # Longest valid span is 18:40 (22 frames) vs 0:12, so dropping 2 leading
+    # frames must not change the chosen segment.
+    assert contiguous_window(masked,0,5,drop_initial=2)==slice(18,40)
+    # Dropping leading frames can change which span is longest: here 0:30 is the
+    # winner normally, but once 25 frames go the later 31:40 span is longer.
+    short=replace(rec,valid_mask=np.r_[np.ones(30,bool),np.zeros(1,bool),np.ones(9,bool)])
+    assert contiguous_window(short,0,5)==slice(0,30)
+    assert contiguous_window(short,0,5,drop_initial=25)==slice(31,40)
+
+    # The caller's mask is never mutated in place.
+    before=valid.copy()
+    contiguous_window(masked,0,5,drop_initial=4)
+    assert np.array_equal(valid,before)
+
+    with pytest.raises(ValueError):
+        contiguous_window(rec,10,5,drop_initial=-1)
+    with pytest.raises(ValueError):  # nothing left to use
+        contiguous_window(rec,10,5,drop_initial=40)
+    with pytest.raises(ValueError):  # remaining segment shorter than min_frames
+        contiguous_window(rec,10,5,drop_initial=37)
+
+
+def test_drop_initial_frames_in_fit_public(tmp_path):
+    """The flag reaches fit_public, moves the window, and is recorded in config."""
+    for i,r in enumerate(records()):
+        save_run(tmp_path/"runs"/f"run-{i:05d}.npz",r)
+    paths=sorted((tmp_path/"runs").glob("*.npz"))
+    # max_frames must stay above fit_public's own 24-frame minimum segment length.
+    report=fit_public(paths,tmp_path/"out",mode="bold",epochs=1,max_frames=30,
+                      drop_initial_frames=3)
+    assert report["config"]["drop_initial_frames"]==3
+    assert all(run["window"]==[3,33] for run in report["runs"])
+
+    base=fit_public(paths,tmp_path/"out_base",mode="bold",epochs=1,max_frames=30)
+    assert base["config"]["drop_initial_frames"]==0
+    assert all(run["window"]==[0,30] for run in base["runs"])
+
+    with pytest.raises(ValueError):
+        fit_public(paths,tmp_path/"out_bad",mode="bold",epochs=1,drop_initial_frames=-1)
 
 
 def test_fmind_nifti_and_order():
@@ -192,3 +248,105 @@ def test_fmind_indexed_download(tmp_path,monkeypatch):
     rec=load_run(paths[0])
     assert rec.timeseries.shape==(150,30)
     assert rec.metadata["dataset_revision"]=="mocksha"
+
+
+def test_fit_public_keeps_best_validation_epoch(tmp_path):
+    """The saved model is the epoch with the lowest validation MSE, and scoring the
+    validation runs leaves training unchanged."""
+    torch.set_num_threads(1)
+    recs=records()
+    splits=subject_split(recs,seed=0)
+    def ar(c,seed):
+        e=np.random.default_rng(seed).normal(size=(150,40));x=np.zeros_like(e)
+        for t in range(1,40): x[:,t]=c*x[:,t-1]+e[:,t]
+        return x.astype(np.float32)
+    # Training on white noise pulls the own-lag toward zero, so the strongly
+    # autocorrelated held-out runs get worse every epoch.
+    paths=[save_run(tmp_path/f"run-{i}.npz",replace(r,timeseries=ar(0. if s=="train" else .95,i)))
+           for i,(r,s) in enumerate(zip(recs,splits))]
+    kw=dict(epochs=3,lr=3e-3,max_frames=30,max_lag_seconds=2,d_model=8,interaction_dim=4)
+    best=fit_public(paths,tmp_path/"best",**kw)
+    last=fit_public(paths,tmp_path/"last",select_best_epoch=False,**kw)
+    curve=best["validation_mse"]
+    held=lambda rep: np.mean([r["dynamics_mse"] for r in rep["runs"] if r["split"]=="validation"])
+    assert best["config"]["lr"]==3e-3 and best["config"]["select_best_epoch"]
+    assert len(curve)==3 and curve[0]<curve[1]<curve[2] and best["selected_epoch"]==1
+    assert held(best)==pytest.approx(curve[0])
+    assert torch.load(tmp_path/"best"/"model.pt",weights_only=False)["selected_epoch"]==1
+    assert last["validation_mse"] is None and last["selected_epoch"]==3
+    assert last["training_loss"]==best["training_loss"]
+    assert held(last)==pytest.approx(curve[-1])
+
+
+def test_ridge_var1_recovers_coupling():
+    rng=np.random.default_rng(0)
+    R=6;W=np.zeros((R,R));W[np.arange(R-1),np.arange(1,R)]=.7  # region r drives r+1
+    def run(T=2000):
+        x=np.zeros((R,T))
+        for t in range(1,T): x[:,t]=W.T@x[:,t-1]+rng.normal(size=R)
+        return x
+    fits=fit_ridge_var1([run(),run()],["a","a"],lambdas=(1e-6,1e3))
+    assert set(fits)=={"a"}
+    assert np.abs(fits["a"][1e-6]-W).max()<.05
+    assert np.abs(fits["a"][1e3]).max()<.01  # a heavy ridge shrinks toward zero
+
+
+def test_fit_public_reports_ridge_var1(tmp_path):
+    torch.set_num_threads(1)
+    paths=[save_run(tmp_path/f"run-{i}.npz",r) for i,r in enumerate(records())]
+    rep=fit_public(paths,tmp_path/"out",epochs=1,max_frames=30,max_lag_seconds=2,d_model=8,interaction_dim=4)
+    for name in ("var1","var1_pooled"):
+        assert rep["baselines"][name]["lambda"] in RIDGE_GRID
+        assert len(rep["baselines"][name]["validation_mse_by_lambda"])==len(RIDGE_GRID)
+    # One TR, so the per-TR and pooled fits coincide.
+    assert all(r["train_var1_mse"]==r["train_var1_pooled_mse"] for r in rep["runs"])
+    test=rep["summary"]["test"];runs=[r for r in rep["runs"] if r["split"]=="test"]
+    assert test["n_runs"]==len(runs)
+    assert test["var1_mse"]==pytest.approx(np.mean([r["train_var1_mse"] for r in runs]))
+    assert test["model_skill_vs_var1_pct"]==pytest.approx(100*(1-test["model_mse"]/test["var1_mse"]))
+    assert set(rep["summary"])=={"validation","test"}
+
+
+def test_within_subcortical_edges(tmp_path):
+    torch.set_num_threads(1)
+    ids={r.roi_id:i for i,r in enumerate(rois150())}
+    route,dyn=masks150();route2,dyn2=masks150(within_subcortical=True)
+    assert np.array_equal(route,route2) and np.all(dyn2[dyn]) and (dyn2&~dyn).sum()==642
+    assert dyn2[ids["S_L_PutVA"],ids["S_R_CauBody"]] and not dyn[ids["S_L_PutVA"],ids["S_R_CauBody"]]
+    assert not dyn2[ids["Th_L_VAi"],ids["GP_L_Ant"]]  # across structures: unchanged
+    assert not np.any(np.diag(dyn2))
+    paths=[save_run(tmp_path/f"run-{i}.npz",r) for i,r in enumerate(records())]
+    kw=dict(epochs=1,max_frames=30,max_lag_seconds=2,d_model=8,interaction_dim=4)
+    on=fit_public(paths,tmp_path/"on",**kw)  # default in bold mode
+    off=fit_public(paths,tmp_path/"off",within_subcortical_edges=False,**kw)
+    assert on["config"]["within_subcortical_edges"] and not off["config"]["within_subcortical_edges"]
+    assert np.array_equal(torch.load(tmp_path/"on"/"model.pt",weights_only=False)["dynamics_mask"],dyn2)
+    assert np.array_equal(torch.load(tmp_path/"off"/"model.pt",weights_only=False)["dynamics_mask"],dyn)
+    with pytest.raises(ValueError,match="public150"):
+        fit_public(paths,tmp_path/"bad",atlas="cbgtc_v1",within_subcortical_edges=True,**kw)
+
+
+def test_global_low_rank_flag(tmp_path):
+    torch.set_num_threads(1)
+    paths=[save_run(tmp_path/f"run-{i}.npz",r) for i,r in enumerate(records())]
+    kw=dict(epochs=1,max_frames=30,max_lag_seconds=2,d_model=8,interaction_dim=4)
+    rep=fit_public(paths,tmp_path/"g",global_low_rank_rank=2,**kw)
+    state=torch.load(tmp_path/"g"/"model.pt",weights_only=False)["model_state_dict"]
+    assert rep["config"]["global_low_rank_rank"]==2 and state["ssm.global_U"].shape==(150,2)
+    base=fit_public(paths,tmp_path/"base",**kw)  # default: off, no extra parameters
+    assert base["config"]["global_low_rank_rank"]==0
+    assert "ssm.global_U" not in torch.load(tmp_path/"base"/"model.pt",weights_only=False)["model_state_dict"]
+    with pytest.raises(ValueError):
+        fit_public(paths,tmp_path/"bad",global_low_rank_rank=-1,**kw)
+
+
+def test_bold_mode_uses_whole_runs_by_default(tmp_path):
+    torch.set_num_threads(1)
+    paths=[save_run(tmp_path/f"run-{i}.npz",r) for i,r in enumerate(records())]
+    kw=dict(epochs=1,max_lag_seconds=2,d_model=8,interaction_dim=4)
+    rep=fit_public(paths,tmp_path/"full",drop_initial_frames=3,**kw)
+    assert rep["config"]["max_frames"]==0 and all(r["window"]==[3,40] for r in rep["runs"])
+    short=fit_public(paths,tmp_path/"short",max_frames=30,**kw)
+    assert all(r["window"]==[0,30] for r in short["runs"])
+    with pytest.raises(ValueError):
+        fit_public(paths,tmp_path/"bad",max_frames=-1,**kw)

@@ -12,3 +12,7 @@
 /public_data/
 /public_runs/
 /public_results/
+
+# Locally built public150 label image
+/atlases/public150/*_dseg.nii.gz
+/atlases/public150/*_build_qc.json

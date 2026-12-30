@@ -15,13 +15,18 @@ def latent_dynamics_loss(
     dynamics_mask: torch.Tensor | None = None,
     return_details: bool = False,
     burn_in: int = 0,
+    target: torch.Tensor | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, dict]:
     """
     M-step objective for fixed inferred latent states.
 
     Transformer drive is fed into the SSM, so both routing parameters and B
-    receive gradients through the transition residual.
+    receive gradients through the transition residual. With `target` [B,R,T],
+    predictions made from x_hat are scored against target instead of x_hat
+    itself (e.g. fixed parcel series when x_hat is a learned voxel pooling).
     """
+    if target is not None and target.shape != x_hat.shape:
+        raise ValueError("target must match x_hat [B,R,T]")
     route = model.route_latent(
         x_hat,
         anat_mask,
@@ -35,7 +40,7 @@ def latent_dynamics_loss(
         tr_seconds=tr_seconds,
         dynamics_mask=anat_mask if dynamics_mask is None else dynamics_mask,
     )
-    resid = x_hat[:, :, 1:] - pred
+    resid = (x_hat if target is None else target)[:, :, 1:] - pred
     if burn_in < 0 or burn_in >= resid.shape[-1]:
         raise ValueError("burn_in must leave at least one transition")
     loss = (resid[..., burn_in:] ** 2).mean()

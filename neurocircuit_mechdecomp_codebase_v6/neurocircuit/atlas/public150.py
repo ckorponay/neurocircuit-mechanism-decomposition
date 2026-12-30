@@ -29,7 +29,23 @@ def rois150():
     return rois
 
 
-def masks150():
+SUBCORTICAL_GROUPS = ("S", "Th", "H", "A", "GP")
+
+
+def within_subcortical_mask(rois):
+    """Every ordered pair of distinct regions inside one subcortical structure (striatum,
+    thalamus, hippocampus, amygdala, pallidum), both hemispheres: 642 edges for rois150."""
+    groups = np.array([r.group for r in rois])
+    mask = np.zeros((len(rois), len(rois)), dtype=bool)
+    for g in SUBCORTICAL_GROUPS:
+        mask |= np.outer(groups == g, groups == g)
+    np.fill_diagonal(mask, False)
+    return mask
+
+
+def masks150(within_subcortical=False):
+    """Return (routing, dynamics) [R_src,R_tgt] masks. within_subcortical adds
+    within_subcortical_mask to the dynamics (SSM) mask only; routing is unchanged."""
     rois = rois150()
     routing = np.zeros((150, 150), dtype=bool)
     for src, tgt in (("C","A"),("A","C"),("C","H"),("H","C"),("C","Th"),
@@ -42,6 +58,8 @@ def masks150():
         for j, t in enumerate(cortical):
             if i != j and _cortical_network(s) == _cortical_network(t):
                 dyn[i,j] = True
+    if within_subcortical:
+        dyn |= within_subcortical_mask(rois)
     return routing, dyn
 
 
